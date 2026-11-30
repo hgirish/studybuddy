@@ -2,21 +2,28 @@
   "version": 2,
   "builds": [
     {
-      "src": "v10-full-stack/api/index.py",
+      "src": "v1-basic-chatbot/api/index.py",
       "use": "@vercel/python"
     },
     {
-      "src": "v10-full-stack/frontend/package.json",
+      "src": "v1-basic-chatbot/frontend/package.json",
       "use": "@vercel/next"
     }
   ],
   "routes": [
-    { "src": "/api/(.*)", "dest": "/v10-full-stack/api/index.py" },
-    { "src": "/(.*)", "dest": "/v10-full-stack/frontend/$1" }
+    {
+      "src": "/api/(.*)",
+      "dest": "/v1-basic-chatbot/api/index.py"
+    },
+    {
+      "src": "/(.*)",
+      "dest": "/v1-basic-chatbot/frontend/$1"
+    }
   ],
   "git": {
     "deploymentEnabled": {
       "main": true
     }
-  }
+  },
+  "ignoreCommand": "bash scripts/should-deploy.sh"
 }
