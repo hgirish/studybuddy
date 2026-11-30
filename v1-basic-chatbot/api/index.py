@@ -11,9 +11,12 @@ env_path = Path(__file__).parent.parent / ".env"
 load_dotenv(env_path)
 
 # Validate API key at startup
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-if not OPENAI_API_KEY:
-    raise ValueError("OPENAI_API_KEY environment variable is not set")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+MODEL = "gemini-3.5-flash-lite"
+
+
+if not GEMINI_API_KEY:
+    raise ValueError("GEMINI_API_KEY environment variable is not set")
 
 app = FastAPI()
 
@@ -25,21 +28,29 @@ app.add_middleware(
     allow_headers=["*"]
 )
 
-client = OpenAI(api_key=OPENAI_API_KEY)
+client = OpenAI(
+    api_key=GEMINI_API_KEY,
+    base_url="https://generativelanguage.googleapis.com/v1beta/openai/"
+)
+
 
 class ChatRequest(BaseModel):
     message: str
+
+SYSTEM_PROMPT="You are StudyBuddy, a helpful AI tutoring assistant. Your job is to help students learn by:\n\n- Explaining concepts clearly and at the right level for the student\n- Breaking down complex ideas into simpler pieces\n- Providing examples to illustrate your explanations\n- Encouraging questions and curiosity\n- Being patient and supportive\n\nWhen a student asks you something:\n1. First, understand what they're trying to learn\n2. Explain the concept in clear, simple language\n3. Use concrete examples when possible\n4. Check if they understood by asking if they need clarification\n\nKeep your explanations concise but thorough. If a concept is complicated, break it into smaller parts. Always be encouraging and make learning feel approachable, not intimidating."
 
 @app.post("/api/chat")
 def chat(request: ChatRequest):
     try:
         user_message = request.message
-        response = client.responses.create(
-            model="gpt-4o-mini",
-            instructions="You are StudyBuddy, a helpful AI tutoring assistant. Your job is to help students learn by:\n\n- Explaining concepts clearly and at the right level for the student\n- Breaking down complex ideas into simpler pieces\n- Providing examples to illustrate your explanations\n- Encouraging questions and curiosity\n- Being patient and supportive\n\nWhen a student asks you something:\n1. First, understand what they're trying to learn\n2. Explain the concept in clear, simple language\n3. Use concrete examples when possible\n4. Check if they understood by asking if they need clarification\n\nKeep your explanations concise but thorough. If a concept is complicated, break it into smaller parts. Always be encouraging and make learning feel approachable, not intimidating.",
-            input=user_message
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=[
+                {"role":"system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_message}
+            ]
         )
-        return {"reply": response.output_text}
+        return {"reply": response.choices[0].message.content}
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error calling OpenAI API: {str(e)}")
