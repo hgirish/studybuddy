@@ -1,8 +1,13 @@
 'use client'
 
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import MessageList, { ChatMessage } from '@/components/MessageList'
 import MessageInput from '@/components/MessageInput'
+
+interface RagStatus {
+    indexing_complete: boolean
+    chunks_in_db: number
+}
 
 const WELCOME_MESSAGE: ChatMessage = {
     id: 'welcome',
@@ -14,6 +19,26 @@ export default function Home() {
     const [messages, setMessages] = useState<ChatMessage[]>([WELCOME_MESSAGE])
     const [input, setInput] = useState('')
     const [isLoading, setIsLoading] = useState(false)
+    const [ragStatus, setRagStatus] = useState<RagStatus | null>(null)
+
+    // Poll RAG status on mount 
+    useEffect(() => {
+        const pollRagStatus = async () => {
+            try {
+                const response = await fetch('/api/status')
+                if (response.ok) {
+                    const data = await response.json()
+                    setRagStatus(data)
+                }
+            } catch (error) {
+                console.error('Error fetching RAG status:', error)
+            }
+        }
+
+        pollRagStatus()
+        const interval = setInterval(pollRagStatus, 5000) // Poll every 5 seconds
+        return () => clearInterval(interval)
+    }, [])
 
     const handleSend = async () => {
         const userMessage = input.trim()
@@ -107,9 +132,19 @@ export default function Home() {
                 disabled={isLoading}
             />
 
-            {/* Version tag */}
+            {/* Version tag with RAG status */}
             <div className="text-center text-xs text-gray-400 py-2 bg-white border-t border-gray-100">
-                StudyBuddy v1
+                StudyBuddy v2
+                {ragStatus?.indexing_complete ? (
+                    <span className="text-green-600">RAG enabled</span>
+                ) : (
+                    <span className="text-amber-500">Indexing...</span>
+                )}
+                {ragStatus && ragStatus.chunks_in_db > 0 && (
+                    <span className="ml-2">
+                        {ragStatus.chunks_in_db} chunks in DB
+                    </span>
+                )}
             </div>
         </div>
     )
