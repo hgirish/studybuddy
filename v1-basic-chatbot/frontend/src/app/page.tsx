@@ -4,14 +4,16 @@ import { useState, useEffect } from 'react'
 import MessageList, { ChatMessage } from '@/components/MessageList'
 import MessageInput from '@/components/MessageInput'
 
-interface RagStatus {
+interface AgentStatus {
     indexing_complete: boolean
+    documents_indexed: number
     chunks_in_db: number
+    current_file: string | null
 }
 
 const WELCOME_MESSAGE: ChatMessage = {
     id: 'welcome',
-    content: "Hi! I'm StudyBuddy, your AI tutoring assistant. What would you like to learn about today?",
+    content: "Hi! I'm StudyBuddy v3, your AI tutoring agent! I use LangChain and Qdrant to intelligently search through Sherlock Holmes stories. Try asking me something like \"Who is Irene Adler?\" or \"What happened in The Red-Headed League?\"",
     role: 'assistant',
 }
 
@@ -19,25 +21,36 @@ export default function Home() {
     const [messages, setMessages] = useState<ChatMessage[]>([WELCOME_MESSAGE])
     const [input, setInput] = useState('')
     const [isLoading, setIsLoading] = useState(false)
-    const [ragStatus, setRagStatus] = useState<RagStatus | null>(null)
+    const [agentStatus, setAgentStatus] = useState<AgentStatus | null>(null)
 
-    // Poll RAG status on mount 
+    // Poll agent status on mount 
     useEffect(() => {
-        const pollRagStatus = async () => {
+        let isMounted = true
+        let intervalId: ReturnType<typeof setInterval> | null = null
+
+        const pollAgentStatus = async () => {
             try {
                 const response = await fetch('/api/status')
                 if (response.ok) {
                     const data = await response.json()
-                    setRagStatus(data)
+                    if (isMounted) {
+                        setAgentStatus(data)
+                        if (data.indexing_complete && intervalId) {
+                            clearInterval(intervalId!)
+                        }
+                    }
                 }
-            } catch (error) {
-                console.error('Error fetching RAG status:', error)
+            } catch {
+                // Retry on failure - backend might not be ready yet
             }
         }
 
-        pollRagStatus()
-        const interval = setInterval(pollRagStatus, 5000) // Poll every 5 seconds
-        return () => clearInterval(interval)
+        pollAgentStatus()
+        intervalId = setInterval(pollAgentStatus, 5000) // Poll every 5 seconds
+        return () => {
+            isMounted = false
+            clearInterval(intervalId)
+        }
     }, [])
 
     const handleSend = async () => {
@@ -87,7 +100,7 @@ export default function Home() {
             setMessages((prev) =>
                 prev.map((msg) =>
                     msg.id === loadingMessageId
-                        ? { ...msg, content: data.reply, isLoading: false }
+                        ? { ...msg, content: data.reply, isLoading: false, reasoning: data.reasoning }
                         : msg
                 )
             )
@@ -132,18 +145,19 @@ export default function Home() {
                 disabled={isLoading}
             />
 
-            {/* Version tag with RAG status */}
+            {/* Version tag with agent status */}
             <div className="text-center text-xs text-gray-400 py-2 bg-white border-t border-gray-100">
-                StudyBuddy v2
-                {ragStatus?.indexing_complete ? (
-                    <span className="text-green-600">RAG enabled</span>
-                ) : (
-                    <span className="text-amber-500">Indexing...</span>
-                )}
-                {ragStatus && ragStatus.chunks_in_db > 0 && (
-                    <span className="ml-2">
-                        {ragStatus.chunks_in_db} chunks in DB
+                StudyBuddy v3 ·{' '}
+                {agentStatus?.indexing_complete ? (
+                    <span className="text-green-600">
+                        {agentStatus.documents_indexed} stories indexed ({agentStatus.chunks_in_db} chunks)
                     </span>
+                ) : agentStatus?.current_file ? (
+                    <span className="text-amber-500">
+                        Indexing &quot;{agentStatus.current_file}&quot;... ({agentStatus.chunks_in_db} chunks)
+                    </span>
+                ) : (
+                    <span className="text-amber-500">Connecting...</span>
                 )}
             </div>
         </div>

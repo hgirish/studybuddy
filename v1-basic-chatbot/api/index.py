@@ -1,6 +1,7 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from contextlib import asynccontextmanager
 
 from pathlib import Path
 import os
@@ -21,34 +22,49 @@ from langchain_community.document_loaders import TextLoader
 from langchain.tools import tool
 from langchain.agents import create_agent
 
+# pip install langchain-huggingface sentence-transformers
+from langchain_huggingface import HuggingFaceEmbeddings
+# from langchain_mistralai import MistralAIEmbeddings
+
 
 # Load .env from parent directory (v1-basic-chatbot/)
 env_path = Path(__file__).parent.parent / ".env"
 load_dotenv(env_path)
 
 # Validate API key at startup
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-MODEL = "google_genai:gemini-3.5-flash-lite"
+# GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+# MODEL = "google_genai:gemini-3.5-flash-lite"
+MODEL = "groq:openai/gpt-oss-120b"
 EMBEDDING_MODEL = "gemini-embedding-001"
-EMBEDDING_DIMENSION = 3072  # Adjust based on the embedding model used
+EMBEDDING_DIMENSION = 384  # Adjust based on the embedding model used
 
 
-if not GEMINI_API_KEY:
-    raise ValueError("GEMINI_API_KEY environment variable is not set")
+# if not GEMINI_API_KEY:
+#     raise ValueError("GEMINI_API_KEY environment variable is not set")
+
+if not GROQ_API_KEY:
+    raise ValueError("GROQ_API_KEY environment variable is not set")
+
+# embeddings = MistralAIEmbeddings(model="mistral-embed")
+embeddings = HuggingFaceEmbeddings(
+    model_name="sentence-transformers/all-MiniLM-L6-v2")
+# Note: Output vector size is 384 (update Qdrant's VectorParams size=384)
+
 
 # ============== RAG Implementation ==============
 
 
 # Initialize embeddings
-embeddings = GoogleGenerativeAIEmbeddings(
-    model=EMBEDDING_MODEL)
+# embeddings = GoogleGenerativeAIEmbeddings(
+#     model=EMBEDDING_MODEL)
 
 # Create in-memory Qdrant client
-client = QdrantClient(":memory:")
+qdrant_client = QdrantClient(":memory:")
 
 COLLECTION_NAME = "study_materials"
 
-client.create_collection(
+qdrant_client.create_collection(
     collection_name=COLLECTION_NAME,
     vectors_config=VectorParams(
         size=EMBEDDING_DIMENSION,  # Adjust based on your embedding model
@@ -57,7 +73,7 @@ client.create_collection(
 )
 
 vector_store = QdrantVectorStore(
-    client=client,
+    client=qdrant_client,
     collection_name=COLLECTION_NAME,
     embedding=embeddings)
 
@@ -103,38 +119,21 @@ def search_materials(query: str) -> str:
     return "\n\n".join(formatted)
 
 
-class SimpleVectorDB:
-    def __init__(self):
-        self.vectors = []
-        self.texts = []
-        self.metadata = []
+# System prompt that defines the agent's behavior
+SYSTEM_PROMPT = """You are StudyBuddy, an AI tutoring assistant helping students study Sherlock Holmes stories.
 
-    def add(self, vector: List[float], text: str, meta: dict):
-        self.vectors.append(vector)
-        self.texts.append(text)
-        self.metadata.append(meta)
+IMPORTANT: The student has uploaded study materials (Sherlock Holmes stories) that you MUST search
+before answering questions about characters, plots, or events. Always use the search_materials tool
+first for any question about:
+- Characters (Holmes, Watson, Irene Adler, Moriarty, etc.)
+- Story plots or mysteries
+- Specific events or quotes
+- Anything related to the study materials
 
-    def search(self, query_vector: List[float], k: int = 5):
-        if not self.vectors:
-            return []
+Only answer from general knowledge for questions completely unrelated to the study materials
+(like math questions or general facts).
 
-        query = np.array(query_vector)
-        similarities = []
-
-        for vec in self.vectors:
-            # Compute cosine similarity
-            similarity = np.dot(query, vec) / \
-                (np.linalg.norm(query) * np.linalg.norm(vec))
-            similarities.append(similarity)
-
-        top_k = np.argsort(similarities)[-k:][::-1]
-
-        results = []
-        for idx in top_k:
-            results.append({'text': self.texts[idx], 'metadata': self.metadata[idx],
-                           'score': float(similarities[idx])})
-
-        return results
+When you search, cite which story the information comes from."""
 
 
 def chunk_text(text: str, chunk_size: int = 500, overlap: int = 50) -> List[str]:
@@ -146,89 +145,6 @@ def chunk_text(text: str, chunk_size: int = 500, overlap: int = 50) -> List[str]
         chunks.append(' '.join(chunk))
 
     return chunks
-
-
-app = FastAPI()
-
-# CORS for local development (frontend on port 3000, backend on port 8000)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"]
-)
-
-
-client = ChatGoogleGenerativeAI(
-    google_api_key=GEMINI_API_KEY,
-    model=MODEL
-)
-vector_db = SimpleVectorDB()
-
-
-def embed_text(text: str) -> List[float]:
-    response = client.embeddings.create(
-        model=EMBEDDING_MODEL,
-        input=text
-    )
-    return response.data[0].embedding
-
-
-def retrieve_context(query: str, k: int = 3) -> str:
-    query_embedding = embed_text(query)
-    results = vector_db.search(query_embedding, k)
-
-    context_parts = []
-    for result in results:
-        context_parts.append(
-            f"[From {result['metadata']['doc_name']}]: {result['text']}")
-
-    return "\n\n".join(context_parts)
-
-
-def answer_question(question: str) -> str:
-    context = retrieve_context(question)
-
-    prompt = f'''You are a StudyBuddy, a helpful tutoring assistant.
-    
-    Given the flowing context from study materials, answer the student's question. Be clear and thorough, and cite which document you are referencing when relevant.
-     If the context does not contain enough information to answer the question, say "I don't know" instead of making up an answer.
-     
-     Context: 
-     {context}
-     
-     Question: {question}'''
-
-    response = client.chat.completions.create(
-        model=MODEL,
-        messages=[{
-            "role": "user",
-            "content": prompt
-        }]
-    )
-
-    return response.choices[0].message.content
-
-
-class ChatRequest(BaseModel):
-    message: str
-
-
-# System prompt
-SYSTEM_PROMPT = """You are StudyBuddy, an AI tutoring assistant helping students study Sherlock Holmes stories.
- 
-IMPORTANT: The student has uploaded study materials (Sherlock Holmes stories) that you MUST search
-before answering questions about characters, plots, or events. Always use the search_materials tool
-first for any question about:
-- Characters (Holmes, Watson, Irene Adler, Moriarty, etc.)
-- Story plots or mysteries
-- Specific events or quotes
-- Anything related to the study materials
- 
-Only answer from general knowledge for questions completely unrelated to the study materials
-(like math questions or general facts).
- 
-When you search, cite which story the information comes from."""
 
 
 tools = [search_materials]
@@ -258,56 +174,104 @@ def index_all_documents():
         total_chunks += num_chunks
         indexing_status["chunks"] = total_chunks
         print(f"Indexed {num_chunks} chunks from {doc_name}.")
+
+    print(
+        f"\nTotal: {total_chunks} chunks indexed from {len(story_files)} stories")
+
     indexing_status["done"] = True
     indexing_status["count"] = len(story_files)
+    indexing_status["current_file"] = ""
     return total_chunks
 
 
-thread = threading.Thread(target=index_all_documents, daemon=True)
-thread.start()
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Start background indexing on startup (runs once when server starts)."""
+    # Start indexing in a background thread so API is responsive immediately
+    thread = threading.Thread(target=index_all_documents, daemon=True)
+    thread.start()
+    print("Server started. Document indexing is running in the background...")
+    yield
 
-response = agent.invoke({
-    "messages": [{"role": "user", "content": "Who is Irene Adler?"}]
-})
+app = FastAPI(lifespan=lifespan, title="StudyBuddy API", version="1.0.0")
 
-messages = response["messages"]
 
-reasoning_parts = []
-final_answer = ""
+# CORS for local development (frontend on port 3000, backend on port 8000)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"]
+)
 
-for msg in messages:
-    msg_type = getattr(msg, "type", None)
-    if msg_type == "ai" and hasattr(msg, "tool_calls") and msg.tool_calls:
-        for tool_call in msg.tool_calls:
-            reasoning_parts.append(f"Action: {tool_call['name']}")
-            reasoning_parts.append(f"Input: {tool_call['args']}")
-    elif msg_type == "tool":
-        tool_name = getattr(msg, "name", "search_materials")
-        reasoning_parts.append(
-            f"Observation from {tool_name}: \n{msg.content[:500]}")
-    elif msg_type == "ai" and hasattr(msg, "content"):
-        if not getattr(msg, "tool_calls", []):
-            final_answer = msg.content
 
-print("Reasoning:", reasoning_parts)
-print("Final Answer:", final_answer)
+class ChatRequest(BaseModel):
+    message: str
 
 
 @app.get("/api/status")
 def get_status():
-    """Check indexing status."""
+    """Check indexing status (useful for showing loading state in frontend)."""
     return {
-        "indexing_complete": len(vector_db.vectors) > 0,
-        "chunks_in_db": len(vector_db.vectors)
+        "indexing_complete": indexing_status["done"],
+        "documents_indexed": indexing_status["count"],
+        "chunks_in_db": indexing_status["chunks"],
+        "current_file": indexing_status["current_file"]
     }
 
 
 @app.post("/api/chat")
 def chat(request: ChatRequest):
-    try:
-        reply = answer_question(request.message)
-        return {"reply": reply}
+    """Handle chat requests from the frontend."""
 
+    try:
+        # Ensure documents are indexed before processing the chat request
+        if not indexing_status["done"]:
+            index_all_documents()
+
+        # Run the agent (it will decide whether to use the search tool)
+        response = agent.invoke({
+            "messages": [{"role": "user", "content": request.message}]
+        })
+
+        # Extract reasoning and final answer from the agent's response
+        messages = response["messages"]
+        reasoning_parts = []
+        final_answer = ""
+
+        for msg in messages:
+            msg_type = getattr(msg, "type", None)
+
+            # Skip the  user message
+            if msg_type == "human":
+                continue
+
+            # Tool calls shown when the agent decides to use a tool (like search_materials)
+            if msg_type == "ai" and hasattr(msg, "tool_calls") and msg.tool_calls:
+                for tool_call in msg.tool_calls:
+                    reasoning_parts.append(f"Action: {tool_call['name']}")
+                    reasoning_parts.append(f"Input: {tool_call['args']}")
+
+            # Tool responses show what the search found
+            elif msg_type == "tool":
+                tool_name = getattr(msg, "name", "search_materials")
+                content = msg.content if msg.content else ''
+                # Truncate long content for readability
+                display_content = content[:800] + \
+                    "..." if len(content) > 800 else content
+
+                reasoning_parts.append(
+                    f"Observation from {tool_name}: \n{display_content}")
+
+            # the final AI message contains the answer to the user's question
+            elif msg_type == "ai" and hasattr(msg, "content"):
+                if not getattr(msg, "tool_calls", []):
+                    final_answer = msg.content
+
+        # combine reasoning steps (can be displayed in frontend to show agent's thought process)
+        reasoning = "\n".join(reasoning_parts) if reasoning_parts else None
+
+        return {"reply": final_answer, "reasoning": reasoning}
     except Exception as e:
         error_detail = f"{type(e).__name__}: {str(e)}"
         raise HTTPException(status_code=500, detail=error_detail)

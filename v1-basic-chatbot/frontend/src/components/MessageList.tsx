@@ -8,6 +8,7 @@ export interface ChatMessage {
     content: string
     role: MessageRole
     isLoading?: boolean
+    reasoning?: string
 }
 
 interface MessageListProps {
@@ -35,6 +36,7 @@ export default function MessageList({ messages }: MessageListProps) {
                         content={message.content}
                         role={message.role}
                         isLoading={message.isLoading}
+                        reasoning={message.reasoning}
                     />
                 ))}
             </div>
