@@ -11,4 +11,11 @@ dependencies = [
     "openai>=1.54.0",
     "python-dotenv>=1.0.0",
     "numpy>=1.26.0",
+    "qdrant-client>=1.20.0",
+    "langchain-qdrant>=1.1.0",
+    "langchain-text-splitters>=1.2.0",
+    "langchain-community>=0.4.2",
+    "langchain-google-genai>=4.5.4",
+    "langchain>=1.5.2",
+    "langchain-groq>=1.2.1",
 ]

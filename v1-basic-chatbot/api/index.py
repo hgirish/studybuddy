@@ -1,12 +1,26 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from openai import OpenAI
+
 from pathlib import Path
 import os
 from dotenv import load_dotenv
 import numpy as np
 from typing import List, Tuple
+from pathlib import Path
+import threading
+
+
+from langchain_qdrant import QdrantVectorStore
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from langchain_google_genai import ChatGoogleGenerativeAI
+from qdrant_client import QdrantClient
+from qdrant_client.models import Distance, VectorParams
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_community.document_loaders import TextLoader
+from langchain.tools import tool
+from langchain.agents import create_agent
+
 
 # Load .env from parent directory (v1-basic-chatbot/)
 env_path = Path(__file__).parent.parent / ".env"
@@ -14,8 +28,9 @@ load_dotenv(env_path)
 
 # Validate API key at startup
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-MODEL = "gemini-3.5-flash-lite"
+MODEL = "google_genai:gemini-3.5-flash-lite"
 EMBEDDING_MODEL = "gemini-embedding-001"
+EMBEDDING_DIMENSION = 3072  # Adjust based on the embedding model used
 
 
 if not GEMINI_API_KEY:
@@ -23,72 +38,69 @@ if not GEMINI_API_KEY:
 
 # ============== RAG Implementation ==============
 
-# Sample study material embedded directly in the code
-STUDY_MATERIAL = """
-Mitosis: Cell Division Explained
 
-Mitosis is the process by which a single cell divides to produce two identical daughter cells. It is essential for growth, repair, and maintenance of living organisms. Mitosis ensures that each new cell receives an exact copy of the parent cell's genetic material.
+# Initialize embeddings
+embeddings = GoogleGenerativeAIEmbeddings(
+    model=EMBEDDING_MODEL)
 
-The Phases of Mitosis
+# Create in-memory Qdrant client
+client = QdrantClient(":memory:")
 
-Mitosis consists of four main phases: prophase, metaphase, anaphase, and telophase. Each phase has distinct characteristics and events.
+COLLECTION_NAME = "study_materials"
 
-Prophase
+client.create_collection(
+    collection_name=COLLECTION_NAME,
+    vectors_config=VectorParams(
+        size=EMBEDDING_DIMENSION,  # Adjust based on your embedding model
+        distance=Distance.COSINE
+    )
+)
 
-During prophase, the chromatin condenses into visible chromosomes. Each chromosome consists of two sister chromatids joined at the centromere. The nuclear envelope begins to break down, and the mitotic spindle starts to form from the centrioles. The spindle fibers extend from the centrioles toward the center of the cell.
+vector_store = QdrantVectorStore(
+    client=client,
+    collection_name=COLLECTION_NAME,
+    embedding=embeddings)
 
-Metaphase
 
-In metaphase, the chromosomes align along the cell's equator, forming what is called the metaphase plate. The spindle fibers attach to the centromeres of each chromosome. This alignment ensures that each daughter cell will receive one copy of each chromosome.
+def index_document(file_path: str, doc_name: str):
+    """Load, chunk, and index a document into the vector database."""
+    loader = TextLoader(file_path, encoding="utf-8")
+    documents = loader.load()
 
-Anaphase
+    text_splitter = RecursiveCharacterTextSplitter(
+        chunk_size=500,
+        chunk_overlap=50,
+        length_function=len)
+    chunks = text_splitter.split_documents(documents)
 
-Anaphase begins when the sister chromatids separate at the centromere. The spindle fibers shorten, pulling the separated chromatids toward opposite poles of the cell. By the end of anaphase, each pole has a complete set of chromosomes.
+    for chunk in chunks:
+        chunk.metadata["source"] = doc_name
 
-Telophase
+    vector_store.add_documents(chunks)
 
-During telophase, the chromosomes arrive at the poles and begin to decondense back into chromatin. The nuclear envelope reforms around each set of chromosomes, creating two separate nuclei. The spindle fibers disassemble.
+    return len(chunks)
 
-Cytokinesis
 
-Following mitosis, cytokinesis divides the cytoplasm, producing two separate daughter cells. In animal cells, a cleavage furrow forms and pinches the cell in two. In plant cells, a cell plate forms between the two nuclei and develops into a new cell wall.
+@tool
+def search_materials(query: str) -> str:
+    """Search the indexed materials for information about a topic.
+    Use this when you need to find specific information from the student's uploaded study materials. Return a concise summary of the relevant information, citing the source document.
 
-Photosynthesis: Converting Light to Energy
+    Args:
+        query (str): The search query or topic to look for in the indexed materials.
+    """
 
-Photosynthesis is the process by which plants, algae, and some bacteria convert light energy into chemical energy stored in glucose. This process is fundamental to life on Earth, as it produces oxygen and forms the base of most food chains.
+    results = vector_store.similarity_search(query, k=3)
 
-The Overall Equation
+    if not results:
+        return "No relevant information found in the study materials."
 
-The overall equation for photosynthesis is: 6CO2 + 6H2O + light energy → C6H12O6 + 6O2. This means six molecules of carbon dioxide and six molecules of water, using light energy, produce one molecule of glucose and six molecules of oxygen.
+    formatted = []
+    for doc in results:
+        source = doc.metadata.get("source", "Unknown")
+        formatted.append(f"[From {source}]: \n{doc.page_content}")
 
-Light-Dependent Reactions
-
-The light-dependent reactions occur in the thylakoid membranes of chloroplasts. Chlorophyll and other pigments absorb light energy, which is used to split water molecules (photolysis), releasing oxygen as a byproduct. This process generates ATP and NADPH, which are energy carriers used in the next stage.
-
-The Calvin Cycle
-
-The Calvin Cycle, also called the light-independent reactions, occurs in the stroma of chloroplasts. It uses the ATP and NADPH from the light-dependent reactions to fix carbon dioxide into glucose. The cycle involves three main stages: carbon fixation, reduction, and regeneration of the starting molecule RuBP.
-
-The Water Cycle
-
-The water cycle, also known as the hydrological cycle, describes the continuous movement of water on, above, and below Earth's surface. It is driven primarily by solar energy and gravity.
-
-Evaporation and Transpiration
-
-Water evaporates from oceans, lakes, and rivers when heated by the sun. Plants also release water vapor through transpiration from their leaves. This water vapor rises into the atmosphere.
-
-Condensation
-
-As water vapor rises and cools, it condenses around tiny particles in the atmosphere to form clouds. This process releases heat energy into the atmosphere.
-
-Precipitation
-
-When water droplets in clouds become too heavy, they fall as precipitation—rain, snow, sleet, or hail. Precipitation replenishes surface water and groundwater supplies.
-
-Collection and Runoff
-
-Precipitation collects in oceans, lakes, rivers, and underground aquifers. Some water flows over land as runoff, eventually returning to larger bodies of water. The cycle then repeats continuously.
-"""
+    return "\n\n".join(formatted)
 
 
 class SimpleVectorDB:
@@ -136,15 +148,6 @@ def chunk_text(text: str, chunk_size: int = 500, overlap: int = 50) -> List[str]
     return chunks
 
 
-def index_study_material():
-    """Index the built-in study material."""
-    if vector_db.vectors:
-        return len(vector_db.vectors)
-
-    index_document(STUDY_MATERIAL, "study-guide")
-    return len(vector_db.vectors)
-
-
 app = FastAPI()
 
 # CORS for local development (frontend on port 3000, backend on port 8000)
@@ -156,15 +159,9 @@ app.add_middleware(
 )
 
 
-@app.on_event("startup")
-def startup_event():
-    """Index study materials when server starts."""
-    index_study_material()
-
-
-client = OpenAI(
-    api_key=GEMINI_API_KEY,
-    base_url="https://generativelanguage.googleapis.com/v1beta/openai/"
+client = ChatGoogleGenerativeAI(
+    google_api_key=GEMINI_API_KEY,
+    model=MODEL
 )
 vector_db = SimpleVectorDB()
 
@@ -175,14 +172,6 @@ def embed_text(text: str) -> List[float]:
         input=text
     )
     return response.data[0].embedding
-
-
-def index_document(text: str, doc_name: str):
-    chunks = chunk_text(text)
-    for i, chunk in enumerate(chunks):
-        embedding = embed_text(chunk)
-        vector_db.add(embedding, chunk, {
-                      "doc_name": doc_name, "chunk_index": i})
 
 
 def retrieve_context(query: str, k: int = 3) -> str:
@@ -225,7 +214,83 @@ class ChatRequest(BaseModel):
     message: str
 
 
-SYSTEM_PROMPT = "You are StudyBuddy, a helpful AI tutoring assistant. Your job is to help students learn by:\n\n- Explaining concepts clearly and at the right level for the student\n- Breaking down complex ideas into simpler pieces\n- Providing examples to illustrate your explanations\n- Encouraging questions and curiosity\n- Being patient and supportive\n\nWhen a student asks you something:\n1. First, understand what they're trying to learn\n2. Explain the concept in clear, simple language\n3. Use concrete examples when possible\n4. Check if they understood by asking if they need clarification\n\nKeep your explanations concise but thorough. If a concept is complicated, break it into smaller parts. Always be encouraging and make learning feel approachable, not intimidating."
+# System prompt
+SYSTEM_PROMPT = """You are StudyBuddy, an AI tutoring assistant helping students study Sherlock Holmes stories.
+ 
+IMPORTANT: The student has uploaded study materials (Sherlock Holmes stories) that you MUST search
+before answering questions about characters, plots, or events. Always use the search_materials tool
+first for any question about:
+- Characters (Holmes, Watson, Irene Adler, Moriarty, etc.)
+- Story plots or mysteries
+- Specific events or quotes
+- Anything related to the study materials
+ 
+Only answer from general knowledge for questions completely unrelated to the study materials
+(like math questions or general facts).
+ 
+When you search, cite which story the information comes from."""
+
+
+tools = [search_materials]
+
+agent = create_agent(model=MODEL, tools=tools, system_prompt=SYSTEM_PROMPT)
+
+indexing_status = {"done": False, "count": 0, "chunks": 0, "current_file": ""}
+
+
+def index_all_documents():
+    """"Index all documents from the documents directory."""
+    if indexing_status["done"]:
+        return indexing_status["chunks"]
+
+    documents_dir = Path("documents")
+    story_files = sorted(
+        list(documents_dir.glob("*.txt")) +
+        list(documents_dir.glob("*.md"))
+    )
+
+    print("Indexing stories...")
+    total_chunks = 0
+    for filepaht in story_files:
+        doc_name = filepaht.stem.replace("-", " ").replace("_", " ").title()
+        indexing_status["current_file"] = doc_name
+        num_chunks = index_document(str(filepaht), doc_name)
+        total_chunks += num_chunks
+        indexing_status["chunks"] = total_chunks
+        print(f"Indexed {num_chunks} chunks from {doc_name}.")
+    indexing_status["done"] = True
+    indexing_status["count"] = len(story_files)
+    return total_chunks
+
+
+thread = threading.Thread(target=index_all_documents, daemon=True)
+thread.start()
+
+response = agent.invoke({
+    "messages": [{"role": "user", "content": "Who is Irene Adler?"}]
+})
+
+messages = response["messages"]
+
+reasoning_parts = []
+final_answer = ""
+
+for msg in messages:
+    msg_type = getattr(msg, "type", None)
+    if msg_type == "ai" and hasattr(msg, "tool_calls") and msg.tool_calls:
+        for tool_call in msg.tool_calls:
+            reasoning_parts.append(f"Action: {tool_call['name']}")
+            reasoning_parts.append(f"Input: {tool_call['args']}")
+    elif msg_type == "tool":
+        tool_name = getattr(msg, "name", "search_materials")
+        reasoning_parts.append(
+            f"Observation from {tool_name}: \n{msg.content[:500]}")
+    elif msg_type == "ai" and hasattr(msg, "content"):
+        if not getattr(msg, "tool_calls", []):
+            final_answer = msg.content
+
+print("Reasoning:", reasoning_parts)
+print("Final Answer:", final_answer)
 
 
 @app.get("/api/status")
@@ -236,23 +301,6 @@ def get_status():
         "chunks_in_db": len(vector_db.vectors)
     }
 
-
-# @app.post("/api/chat")
-# def chat(request: ChatRequest):
-#     try:
-#         user_message = request.message
-#         response = client.chat.completions.create(
-#             model=MODEL,
-#             messages=[
-#                 {"role": "system", "content": SYSTEM_PROMPT},
-#                 {"role": "user", "content": user_message}
-#             ]
-#         )
-#         return {"reply": response.choices[0].message.content}
-
-#     except Exception as e:
-#         raise HTTPException(
-#             status_code=500, detail=f"Error calling OpenAI API: {str(e)}")
 
 @app.post("/api/chat")
 def chat(request: ChatRequest):
