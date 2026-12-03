@@ -18,5 +18,5 @@ dependencies = [
     "langchain-google-genai>=4.5.4",
     "langchain>=1.5.2",
     "langchain-groq>=1.2.1",
-    "langchain-cloudflare>=0.4.4"
+    "langchain-cloudflare>=0.4.4",
 ]
