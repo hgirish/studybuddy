@@ -31,7 +31,8 @@ from langchain_community.embeddings.cloudflare_workersai import (
 )
 
 # Load .env from parent directory (v1-basic-chatbot/)
-env_path = Path(__file__).parent.parent / ".env"
+BASE_DIR = Path(__file__).resolve().parent.parent
+env_path = BASE_DIR / ".env"
 load_dotenv(env_path)
 
 # Validate API key at startup
@@ -181,7 +182,7 @@ def index_all_documents():
     if indexing_status["done"]:
         return indexing_status["chunks"]
 
-    documents_dir = Path("documents")
+    documents_dir = BASE_DIR / "documents"
     story_files = sorted(
         list(documents_dir.glob("*.txt")) +
         list(documents_dir.glob("*.md"))
