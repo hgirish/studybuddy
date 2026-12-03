@@ -10,7 +10,7 @@ import numpy as np
 from typing import List, Tuple
 from pathlib import Path
 import threading
-
+import httpx
 
 from langchain_qdrant import QdrantVectorStore
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
@@ -21,11 +21,14 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import TextLoader
 from langchain.tools import tool
 from langchain.agents import create_agent
+from langchain_huggingface import HuggingFaceEndpointEmbeddings
 
 # pip install langchain-huggingface sentence-transformers
 from langchain_huggingface import HuggingFaceEmbeddings
 # from langchain_mistralai import MistralAIEmbeddings
-
+from langchain_community.embeddings.cloudflare_workersai import (
+    CloudflareWorkersAIEmbeddings,
+)
 
 # Load .env from parent directory (v1-basic-chatbot/)
 env_path = Path(__file__).parent.parent / ".env"
@@ -34,6 +37,7 @@ load_dotenv(env_path)
 # Validate API key at startup
 # GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+HF_TOKEN = os.getenv("HF_TOKEN")
 # MODEL = "google_genai:gemini-3.5-flash-lite"
 MODEL = "groq:openai/gpt-oss-120b"
 EMBEDDING_MODEL = "gemini-embedding-001"
@@ -46,9 +50,27 @@ EMBEDDING_DIMENSION = 384  # Adjust based on the embedding model used
 if not GROQ_API_KEY:
     raise ValueError("GROQ_API_KEY environment variable is not set")
 
+
+# def get_embedding(text: str) -> list[float]:
+#     url = f"https://cloudflare.com{os.environ['CF_ACCOUNT_ID']}/ai/run/@cf/baai/bge-small-en-v1.5"
+#     response = httpx.post(
+#         url,
+#         headers={"Authorization": f"Bearer {os.environ['CF_API_TOKEN']}"},
+#         json={"text": [text]},
+#     )
+#     response.raise_for_status()
+#     return response.json()["result"]["data"][0]
+
 # embeddings = MistralAIEmbeddings(model="mistral-embed")
-embeddings = HuggingFaceEmbeddings(
-    model_name="sentence-transformers/all-MiniLM-L6-v2")
+# embeddings = HuggingFaceEndpointEmbeddings(
+#     model="BAAI/bge-small-en-v1.5",
+#     huggingfacehub_api_token=os.environ["HF_TOKEN"],
+# )
+embeddings = CloudflareWorkersAIEmbeddings(
+    account_id=os.environ["CLOUDFLARE_ACCOUNT_ID"],
+    api_token=os.environ["CLOUDFLARE_API_TOKEN"],
+    model_name="@cf/baai/bge-small-en-v1.5",
+)
 # Note: Output vector size is 384 (update Qdrant's VectorParams size=384)
 
 
