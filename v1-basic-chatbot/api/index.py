@@ -13,22 +13,16 @@ import threading
 import httpx
 
 from langchain_qdrant import QdrantVectorStore
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
-from langchain_google_genai import ChatGoogleGenerativeAI
+# from langchain_google_genai import GoogleGenerativeAIEmbeddings
+# from langchain_google_genai import ChatGoogleGenerativeAI
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, VectorParams
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import TextLoader
 from langchain.tools import tool
 from langchain.agents import create_agent
-from langchain_huggingface import HuggingFaceEndpointEmbeddings
+from langchain_cloudflare import CloudflareWorkersAIEmbeddings
 
-# pip install langchain-huggingface sentence-transformers
-from langchain_huggingface import HuggingFaceEmbeddings
-# from langchain_mistralai import MistralAIEmbeddings
-from langchain_community.embeddings.cloudflare_workersai import (
-    CloudflareWorkersAIEmbeddings,
-)
 
 # Load .env from parent directory (v1-basic-chatbot/)
 BASE_DIR = Path(__file__).resolve().parent.parent
