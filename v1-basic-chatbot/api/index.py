@@ -183,6 +183,10 @@ def index_all_documents():
         return indexing_status["chunks"]
 
     documents_dir = BASE_DIR / "documents"
+    print(f"Looking for documents in: {documents_dir.resolve()}")
+    if not documents_dir.exists():
+        raise FileNotFoundError(
+            f"Documents directory not found: {documents_dir.resolve()}")
     story_files = sorted(
         list(documents_dir.glob("*.txt")) +
         list(documents_dir.glob("*.md"))
