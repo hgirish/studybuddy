@@ -1,3 +1,5 @@
+from fastapi import HTTPException
+import asyncio
 from fastapi import BackgroundTasks
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -260,14 +262,34 @@ async def build_index(background_tasks: BackgroundTasks):
 
 
 @app.get("/api/status")
-def get_status():
-    """Check indexing status (useful for showing loading state in frontend)."""
-    return {
-        "indexing_complete": indexing_status["done"],
-        "documents_indexed": indexing_status["count"],
-        "chunks_in_db": indexing_status["chunks"],
-        "current_file": indexing_status["current_file"]
-    }
+async def get_status():
+    """Check indexing status directly from Qdrant + in-progress state."""
+    try:
+        # Check if collection exists and get live point count from Qdrant
+        exists = await asyncio.to_thread(
+            qdrant_client.collection_exists, collection_name=COLLECTION_NAME
+        )
+        qdrant_chunks = 0
+        if exists:
+            count_res = await asyncio.to_thread(
+                qdrant_client.count, collection_name=COLLECTION_NAME, exact=True
+            )
+            qdrant_chunks = count_res.count
+
+        # Sync local state if Qdrant already has persisted chunks from a prior run
+        is_complete = indexing_status["done"] or (
+            qdrant_chunks > 0 and not indexing_status["current_file"]
+        )
+
+        return {
+            "indexing_complete": is_complete,
+            "documents_indexed": indexing_status["count"],
+            "chunks_in_db": qdrant_chunks or indexing_status["chunks"],
+            "current_file": indexing_status["current_file"],
+        }
+    except Exception as e:
+        raise HTTPException(
+            status_code=503, detail=f"Qdrant status check failed: {e}")
 
 
 @app.post("/api/chat")
