@@ -1,7 +1,8 @@
+from fastapi import BackgroundTasks
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from contextlib import asynccontextmanager
+
 
 from pathlib import Path
 import os
@@ -61,9 +62,16 @@ if not GROQ_API_KEY:
 #     model="BAAI/bge-small-en-v1.5",
 #     huggingfacehub_api_token=os.environ["HF_TOKEN"],
 # )
+
+account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
+api_token = os.environ.get("CLOUDFLARE_API_TOKEN")
+
+if not account_id or not api_token:
+    raise ValueError("Missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN")
+
 embeddings = CloudflareWorkersAIEmbeddings(
-    account_id=os.environ["CLOUDFLARE_ACCOUNT_ID"],
-    api_token=os.environ["CLOUDFLARE_API_TOKEN"],
+    account_id=account_id,
+    api_token=api_token,
     model_name="@cf/baai/bge-small-en-v1.5",
 )
 # Note: Output vector size is 384 (update Qdrant's VectorParams size=384)
@@ -77,17 +85,25 @@ embeddings = CloudflareWorkersAIEmbeddings(
 #     model=EMBEDDING_MODEL)
 
 # Create in-memory Qdrant client
-qdrant_client = QdrantClient(":memory:")
+# qdrant_client = QdrantClient(":memory:")
+qdrant_url = os.environ.get("QDRANT_URL")
+qdrant_api_key = os.environ.get("QDRANT_API_KEY")
+if not qdrant_url or not qdrant_api_key:
+    raise ValueError("Missing QDRANT_URL or QDRANT_API_KEY")
 
-COLLECTION_NAME = "study_materials"
-
-qdrant_client.create_collection(
-    collection_name=COLLECTION_NAME,
-    vectors_config=VectorParams(
-        size=EMBEDDING_DIMENSION,  # Adjust based on your embedding model
-        distance=Distance.COSINE
-    )
+qdrant_client = QdrantClient(
+    url=qdrant_url,
+    api_key=qdrant_api_key,
 )
+COLLECTION_NAME = "study_materials"
+if not qdrant_client.collection_exists(collection_name=COLLECTION_NAME):
+    qdrant_client.create_collection(
+        collection_name=COLLECTION_NAME,
+        vectors_config=VectorParams(
+            size=EMBEDDING_DIMENSION,  # Adjust based on your embedding model
+            distance=Distance.COSINE
+        )
+    )
 
 vector_store = QdrantVectorStore(
     client=qdrant_client,
@@ -172,6 +188,10 @@ indexing_status = {"done": False, "count": 0, "chunks": 0, "current_file": ""}
 
 
 def index_all_documents():
+    if qdrant_client.count(collection_name=COLLECTION_NAME).count > 0:
+        indexing_status["done"] = True
+        return indexing_status["chunks"]
+
     """"Index all documents from the documents directory."""
     if indexing_status["done"]:
         return indexing_status["chunks"]
@@ -205,16 +225,16 @@ def index_all_documents():
     return total_chunks
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Start background indexing on startup (runs once when server starts)."""
-    # Start indexing in a background thread so API is responsive immediately
-    thread = threading.Thread(target=index_all_documents, daemon=True)
-    thread.start()
-    print("Server started. Document indexing is running in the background...")
-    yield
+# @asynccontextmanager
+# async def lifespan(app: FastAPI):
+#     """Start background indexing on startup (runs once when server starts)."""
+#     # Start indexing in a background thread so API is responsive immediately
+#     thread = threading.Thread(target=index_all_documents, daemon=True)
+#     thread.start()
+#     print("Server started. Document indexing is running in the background...")
+#     yield
 
-app = FastAPI(lifespan=lifespan, title="StudyBuddy API", version="1.0.0")
+app = FastAPI(title="StudyBuddy API", version="1.0.0")
 
 
 # CORS for local development (frontend on port 3000, backend on port 8000)
@@ -228,6 +248,15 @@ app.add_middleware(
 
 class ChatRequest(BaseModel):
     message: str
+
+
+@app.get("/api/build_index")
+async def build_index(background_tasks: BackgroundTasks):
+    if indexing_status["done"]:
+        return {"message": "Indexing already completed."}
+
+    background_tasks.add_task(index_all_documents)
+    return {"message": "Indexing started in background."}
 
 
 @app.get("/api/status")
