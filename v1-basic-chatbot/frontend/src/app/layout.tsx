@@ -14,14 +14,28 @@ export const metadata: Metadata = {
     manifest: '/images/site.webmanifest',
 }
 
+// Script to initialize theme before render (prevents flash)
+const themeInitScript = `
+(function() {
+    const savedTheme = localStorage.getItem('theme');
+    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const theme = savedTheme || (prefersDark ? 'dark' : 'light');
+    document.documentElement.setAttribute('data-theme', theme);
+})();
+`
+
+
 export default function RootLayout({
     children,
 }: {
     children: React.ReactNode
 }) {
     return (
-        <html lang="en">
-            <body className="bg-white text-gray-900 antialiased">
+        <html lang="en" suppressHydrationWarning>
+            <head>
+                <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
+            </head>
+            <body className="bg-white text-gray-900 antialiased dark:bg-[hsl(220,15%,13%)] dark:text-[hsl(0,0%,92%)]">
                 {children}
             </body>
         </html>

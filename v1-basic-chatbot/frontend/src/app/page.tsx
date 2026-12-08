@@ -1,165 +1,338 @@
 'use client'
 
-import { useState, useEffect } from 'react'
-import MessageList, { ChatMessage } from '@/components/MessageList'
-import MessageInput from '@/components/MessageInput'
+import { useState, useEffect, useCallback } from 'react'
+import HomeScreen from '../components/HomeScreen'
+import StudyScreen from '../components/StudyScreen'
+import ChatPanel from '../components/ChatPanel'
+import Sidebar from '../components/Sidebar'
+
+// Types
+interface Chapter {
+    id: number
+    title: string
+    sections: { name: string; subtopics: string[] }[]
+}
+
+interface Flashcard {
+    question: string
+    answer: string
+    topic: string
+    source: 'rag' | 'llm'
+}
+
+interface ChatMessage {
+    id: string
+    content: string
+    role: 'user' | 'assistant'
+    isLoading?: boolean
+}
 
 interface AgentStatus {
     indexing_complete: boolean
     documents_indexed: number
     chunks_in_db: number
-    current_file: string | null
-}
-
-const WELCOME_MESSAGE: ChatMessage = {
-    id: 'welcome',
-    content: "Hi! I'm StudyBuddy v3, your AI tutoring agent! I use LangChain and Qdrant to intelligently search through Sherlock Holmes stories. Try asking me something like \"Who is Irene Adler?\" or \"What happened in The Red-Headed League?\"",
-    role: 'assistant',
+    current_file: string
 }
 
 export default function Home() {
-    const [messages, setMessages] = useState<ChatMessage[]>([WELCOME_MESSAGE])
-    const [input, setInput] = useState('')
+    // Navigation state
+    const [currentScreen, setCurrentScreen] = useState<'home' | 'study'>('home')
+
+    // Chapter selection state
+    const [chapters, setChapters] = useState<Chapter[]>([])
+    const [selectedChapter, setSelectedChapter] = useState<number | null>(null)
+    const [scope, setScope] = useState<'single' | 'cumulative'>('single')
+
+    // Flashcard state
+    const [currentCard, setCurrentCard] = useState<Flashcard | null>(null)
+    const [isFlipped, setIsFlipped] = useState(false)
     const [isLoading, setIsLoading] = useState(false)
+
+    // Chat state
+    const [chatOpen, setChatOpen] = useState(false)
+    const [chatMessages, setChatMessages] = useState<ChatMessage[]>([])
+    const [isChatLoading, setIsChatLoading] = useState(false)
+
+    // Status state
     const [agentStatus, setAgentStatus] = useState<AgentStatus | null>(null)
 
-    // Poll agent status on mount 
-    useEffect(() => {
-        let isMounted = true
-        let intervalId: ReturnType<typeof setInterval> | null = null
+    // Get current chapter object
+    const currentChapter = chapters.find((c) => c.id === selectedChapter) || null
 
-        const pollAgentStatus = async () => {
+    // Status message for home screen
+    const getStatusMessage = () => {
+        if (!agentStatus) return 'Connecting to agent...'
+        if (!agentStatus.indexing_complete) {
+            return `Indexing "${agentStatus.current_file}"... (${agentStatus.chunks_in_db} chunks)`
+        }
+        return `${agentStatus.documents_indexed} guides indexed (${agentStatus.chunks_in_db} chunks)`
+    }
+
+    // Poll status until indexing complete
+    useEffect(() => {
+        const checkStatus = async () => {
             try {
-                const response = await fetch('/api/status')
-                if (response.ok) {
-                    const data = await response.json()
-                    if (isMounted) {
-                        setAgentStatus(data)
-                        if (data.indexing_complete && intervalId) {
-                            clearInterval(intervalId!)
-                        }
-                    }
+                const res = await fetch('/api/status')
+                if (res.ok) {
+                    const data = await res.json()
+                    setAgentStatus(data)
+                    return data.indexing_complete
                 }
-            } catch {
-                // Retry on failure - backend might not be ready yet
+            } catch (err) {
+                console.error('The status check failed:', err)
+            }
+            return false
+        }
+
+        const poll = async () => {
+            const complete = await checkStatus()
+            if (!complete) {
+                setTimeout(poll, 2000)
             }
         }
 
-        pollAgentStatus()
-        intervalId = setInterval(pollAgentStatus, 5000) // Poll every 5 seconds
-        return () => {
-            isMounted = false
-            clearInterval(intervalId)
-        }
+        poll()
     }, [])
 
-    const handleSend = async () => {
-        const userMessage = input.trim()
-        if (!userMessage || isLoading) return
-
-        // Add user message
-        const userMessageObj: ChatMessage = {
-            id: `user-${Date.now()}`,
-            content: userMessage,
-            role: 'user',
+    // Fetch chapters when agent is ready
+    useEffect(() => {
+        if (agentStatus?.indexing_complete && chapters.length === 0) {
+            fetch('/api/chapters')
+                .then((res) => res.json())
+                .then((data) => {
+                    setChapters(data.chapters || [])
+                    // Auto-select first chapter
+                    if (data.chapters?.length > 0) {
+                        setSelectedChapter(data.chapters[0].id)
+                    }
+                })
+                .catch((err) => console.error('Failed to load chapters:', err))
         }
+    }, [agentStatus?.indexing_complete, chapters.length])
 
-        // Add loading message
-        const loadingMessageId = `assistant-${Date.now()}`
-        const loadingMessage: ChatMessage = {
-            id: loadingMessageId,
-            content: '',
-            role: 'assistant',
-            isLoading: true,
-        }
-
-        setMessages((prev) => [...prev, userMessageObj, loadingMessage])
-        setInput('')
-        setIsLoading(true)
-
-        try {
-            const response = await fetch('/api/chat', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({ message: userMessage }),
-            })
-
-            if (!response.ok) {
-                throw new Error(
-                    response.status === 500
-                        ? 'Server error. Please check that the API key is configured.'
-                        : 'Unable to connect to the server. Please try again.'
-                )
+    // Keyboard shortcuts
+    useEffect(() => {
+        const handleKeyDown = (e: KeyboardEvent) => {
+            // Don't trigger if typing in input
+            if (
+                e.target instanceof HTMLInputElement ||
+                e.target instanceof HTMLTextAreaElement
+            ) {
+                return
             }
 
-            const data = await response.json()
+            if (e.code === 'Space' && currentScreen === 'study' && !chatOpen) {
+                // Prevent page scroll
+                e.preventDefault()
+                // Only flip if the flashcard itself isn't handling this event
+                // (flashcard has role="button" and handles Space via onKeyDown)
+                const target = e.target as HTMLElement
+                if (!target.closest('.flashcard')) {
+                    setIsFlipped((prev) => !prev)
+                }
+            }
 
-            // Replace loading message with actual response
-            setMessages((prev) =>
-                prev.map((msg) =>
-                    msg.id === loadingMessageId
-                        ? { ...msg, content: data.reply, isLoading: false, reasoning: data.reasoning }
-                        : msg
+            if (e.code === 'Escape' && chatOpen) {
+                setChatOpen(false)
+            }
+        }
+
+        window.addEventListener('keydown', handleKeyDown)
+        return () => window.removeEventListener('keydown', handleKeyDown)
+    }, [currentScreen, chatOpen])
+
+    // Fetch flashcard
+    const fetchFlashcard = useCallback(
+        async (currentTopic?: string, previousQuestion?: string) => {
+            if (!selectedChapter) return
+
+            setIsLoading(true)
+            setIsFlipped(false)
+
+            try {
+                const res = await fetch('/api/flashcard', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        chapter_id: selectedChapter,
+                        scope,
+                        current_topic: currentTopic,
+                        previous_question: previousQuestion,
+                    }),
+                })
+
+                if (res.ok) {
+                    const data = await res.json()
+                    setCurrentCard(data)
+                } else {
+                    console.error('Flashcard fetch failed:', res.status)
+                }
+            } catch (err) {
+                console.error('Flashcard fetch error:', err)
+            } finally {
+                setIsLoading(false)
+            }
+        },
+        [selectedChapter, scope]
+    )
+
+    // Handlers
+    const handleStartStudy = () => {
+        setCurrentScreen('study')
+        fetchFlashcard()
+    }
+
+    const handleBack = () => {
+        setCurrentScreen('home')
+        setCurrentCard(null)
+        setChatMessages([])
+        setChatOpen(false)
+    }
+
+    const handleGotIt = () => {
+        // New random topic
+        fetchFlashcard()
+    }
+
+    const handleStudyMore = () => {
+        // Same topic, different question
+        if (currentCard) {
+            fetchFlashcard(currentCard.topic, currentCard.question)
+        }
+    }
+
+    const handleFlip = () => {
+        setIsFlipped((prev) => !prev)
+    }
+
+    const handleOpenChat = () => {
+        setChatOpen(true)
+    }
+
+    const handleCloseChat = () => {
+        setChatOpen(false)
+    }
+
+    const handleSendMessage = async (message: string) => {
+        // Add user message
+        const userMsgId = `user-${Date.now()}`
+        const assistantMsgId = `assistant-${Date.now()}`
+
+        setChatMessages((prev) => [
+            ...prev,
+            { id: userMsgId, content: message, role: 'user' },
+            { id: assistantMsgId, content: '', role: 'assistant', isLoading: true },
+        ])
+        setIsChatLoading(true)
+
+        try {
+            const res = await fetch('/api/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    message,
+                    chapter_id: selectedChapter,
+                    scope,
+                    card_context: currentCard
+                        ? {
+                            question: currentCard.question,
+                            answer: currentCard.answer,
+                            topic: currentCard.topic,
+                        }
+                        : undefined,
+                }),
+            })
+
+            if (res.ok) {
+                const data = await res.json()
+                setChatMessages((prev) =>
+                    prev.map((msg) =>
+                        msg.id === assistantMsgId
+                            ? {
+                                ...msg,
+                                content: data.reply,
+                                isLoading: false,
+                            }
+                            : msg
+                    )
                 )
-            )
-        } catch (error) {
-            const errorMessage =
-                error instanceof Error
-                    ? error.message
-                    : 'Something went wrong. Please try again.'
-
-            // Replace loading message with error
-            setMessages((prev) =>
+            } else {
+                setChatMessages((prev) =>
+                    prev.map((msg) =>
+                        msg.id === assistantMsgId
+                            ? {
+                                ...msg,
+                                content: 'Sorry, I encountered an error. Please try again.',
+                                isLoading: false,
+                            }
+                            : msg
+                    )
+                )
+            }
+        } catch (err) {
+            console.error('Chat error:', err)
+            setChatMessages((prev) =>
                 prev.map((msg) =>
-                    msg.id === loadingMessageId
-                        ? { ...msg, content: errorMessage, role: 'error', isLoading: false }
+                    msg.id === assistantMsgId
+                        ? {
+                            ...msg,
+                            content: 'Sorry, I encountered an error. Please try again.',
+                            isLoading: false,
+                        }
                         : msg
                 )
             )
         } finally {
-            setIsLoading(false)
+            setIsChatLoading(false)
         }
     }
 
     return (
-        <div className="flex flex-col h-screen">
-            {/* Header */}
-            <header className="border-b border-gray-200 bg-white px-4 py-3">
-                <div className="max-w-3xl mx-auto">
-                    <h1 className="text-xl font-semibold text-[var(--color-primary)]">
-                        StudyBuddy
-                    </h1>
-                </div>
-            </header>
+        <div className="flex h-screen bg-white dark:bg-[hsl(220,15%,13%)]">
+            {/* Sidebar - desktop only, visible during study */}
+            {currentScreen === 'study' && (
+                <Sidebar
+                    chapter={currentChapter}
+                    scope={scope}
+                    agentStatus={agentStatus}
+                />
+            )}
 
-            {/* Messages */}
-            <MessageList messages={messages} />
-
-            {/* Input */}
-            <MessageInput
-                value={input}
-                onChange={setInput}
-                onSend={handleSend}
-                disabled={isLoading}
-            />
-
-            {/* Version tag with agent status */}
-            <div className="text-center text-xs text-gray-400 py-2 bg-white border-t border-gray-100">
-                StudyBuddy v3 ·{' '}
-                {agentStatus?.indexing_complete ? (
-                    <span className="text-green-600">
-                        {agentStatus.documents_indexed} stories indexed ({agentStatus.chunks_in_db} chunks)
-                    </span>
-                ) : agentStatus?.current_file ? (
-                    <span className="text-amber-500">
-                        Indexing &quot;{agentStatus.current_file}&quot;... ({agentStatus.chunks_in_db} chunks)
-                    </span>
+            {/* Main content */}
+            <main className="flex-1 flex flex-col overflow-hidden">
+                {currentScreen === 'home' ? (
+                    <HomeScreen
+                        chapters={chapters}
+                        selectedChapter={selectedChapter}
+                        scope={scope}
+                        onChapterChange={setSelectedChapter}
+                        onScopeChange={setScope}
+                        onStart={handleStartStudy}
+                        disabled={!agentStatus?.indexing_complete}
+                        statusMessage={getStatusMessage()}
+                    />
                 ) : (
-                    <span className="text-amber-500">Connecting...</span>
+                    <StudyScreen
+                        card={currentCard}
+                        isFlipped={isFlipped}
+                        isLoading={isLoading}
+                        onFlip={handleFlip}
+                        onGotIt={handleGotIt}
+                        onStudyMore={handleStudyMore}
+                        onOpenChat={handleOpenChat}
+                        onBack={handleBack}
+                    />
                 )}
-            </div>
+            </main>
+
+            {/* Chat panel */}
+            <ChatPanel
+                open={chatOpen}
+                messages={chatMessages}
+                onClose={handleCloseChat}
+                onSendMessage={handleSendMessage}
+                isLoading={isChatLoading}
+            />
         </div>
     )
 }

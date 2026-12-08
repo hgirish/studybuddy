@@ -1,5 +1,7 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
 @theme {
   --color-primary: #2563eb;
   --color-primary-hover: #1d4ed8;
@@ -7,6 +9,59 @@
   --color-assistant-bg: #f3f4f6;
   --color-error-bg: #fef2f2;
   --color-error-text: #dc2626;
+}
+
+/* ===== CSS Variables for Theming ===== */
+:root {
+  /* Primary palette */
+  --color-primary-main: hsl(135 26% 39%);
+  --color-primary-light: hsl(120 40% 94%);
+  --color-primary-dark: hsl(140 29% 25%);
+
+  /* Secondary */
+  --color-secondary: hsl(36 86% 62%);
+
+  /* Backgrounds */
+  --color-bg: hsl(0 0% 98%);
+  --color-bg-secondary: hsl(0 0% 94%);
+  --color-card: hsl(0 0% 100%);
+  --color-card-answer: hsl(120 33% 98%);
+
+  /* Borders */
+  --color-border: hsl(0 0% 87%);
+
+  /* Text */
+  --color-text: hsl(0 0% 20%);
+  --color-text-muted: hsl(0 0% 35%);
+  --color-text-hint: hsl(0 0% 46%);
+
+  /* Shadows */
+  --shadow-card: 0 2px 10px hsl(0 0% 0% / 0.1);
+}
+
+/* ===== Dark Mode ===== */
+[data-theme="dark"] {
+  /* Primary palette - slightly brighter for dark mode */
+  --color-primary-main: hsl(135 35% 45%);
+  --color-primary-light: hsl(140 20% 20%);
+  --color-primary-dark: hsl(135 30% 60%);
+
+  /* Backgrounds */
+  --color-bg: hsl(220 15% 13%);
+  --color-bg-secondary: hsl(220 15% 18%);
+  --color-card: hsl(220 15% 18%);
+  --color-card-answer: hsl(140 15% 18%);
+
+  /* Borders */
+  --color-border: hsl(220 10% 30%);
+
+  /* Text */
+  --color-text: hsl(0 0% 92%);
+  --color-text-muted: hsl(0 0% 70%);
+  --color-text-hint: hsl(0 0% 55%);
+
+  /* Shadow */
+  --shadow-card: 0 2px 10px hsl(0 0% 0% / 0.3);
 }
 
 /* Loading dots animation */
@@ -162,41 +217,261 @@
   color: rgba(255, 255, 255, 0.9);
 }
 
-/* Reasoning toggle */
-.reasoning-container {
-  margin-top: 0.5rem;
+/* ===== V4 Flashcard Styles ===== */
+
+/* Flashcard container with perspective for 3D effect */
+.flashcard-container {
+  perspective: 1000px;
+  width: 100%;
+  max-width: 320px;
+  aspect-ratio: 3/4;
 }
 
-.reasoning-toggle {
+@media (min-width: 640px) {
+  .flashcard-container {
+    max-width: 400px;
+  }
+}
+
+/* Flashcard with 3D flip animation */
+.flashcard {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  transform-style: preserve-3d;
+  transition: transform 0.6s;
+  cursor: pointer;
+}
+
+.flashcard.flipped {
+  transform: rotateY(180deg);
+}
+
+/* Reduced motion preference */
+@media (prefers-reduced-motion: reduce) {
+  .flashcard {
+    transition: none;
+  }
+
+  .flashcard.flipped {
+    transform: none;
+  }
+
+  /* Hide front when flipped without animation */
+  .flashcard.flipped .flashcard-front {
+    visibility: hidden;
+  }
+
+  .flashcard.flipped .flashcard-back {
+    transform: none;
+    visibility: visible;
+  }
+}
+
+/* Card faces */
+.flashcard-face {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  backface-visibility: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 1.5rem;
+  border-radius: 1rem;
+  box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
+  border: 1px solid #e5e7eb;
+}
+
+.flashcard-front {
+  background: white;
+}
+
+.flashcard-back {
+  background: #f0fdf4;
+  transform: rotateY(180deg);
+}
+
+/* Topic badge */
+.topic-badge {
+  display: inline-block;
+  background: #e0e7ff;
+  color: #3730a3;
+  font-size: 0.75rem;
+  font-weight: 500;
+  padding: 0.25rem 0.75rem;
+  border-radius: 9999px;
+  margin-bottom: 1rem;
+  text-align: center;
+}
+
+/* Source badges */
+.source-badge {
+  font-size: 0.75rem;
+  padding: 0.25rem 0.75rem;
+  border-radius: 9999px;
+  font-weight: 500;
+}
+
+.source-rag {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.source-llm {
+  background: #dbeafe;
+  color: #1e40af;
+}
+
+/* ===== Chat Panel Styles ===== */
+
+.chat-panel {
+  position: fixed;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 70vh;
+  background: white;
+  border-top-left-radius: 1rem;
+  border-top-right-radius: 1rem;
+  box-shadow: 0 -4px 6px -1px rgba(0, 0, 0, 0.1);
+  transform: translateY(100%);
+  transition: transform 0.3s ease-out;
+  display: flex;
+  flex-direction: column;
+}
+
+.chat-panel.open {
+  transform: translateY(0);
+}
+
+/* Desktop chat panel - slide from right */
+@media (min-width: 640px) {
+  .chat-panel {
+    position: fixed;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    left: auto;
+    width: 400px;
+    height: 100%;
+    border-radius: 0;
+    border-left: 1px solid #e5e7eb;
+    transform: translateX(100%);
+  }
+
+  .chat-panel.open {
+    transform: translateX(0);
+  }
+}
+
+/* Reduced motion for chat panel */
+@media (prefers-reduced-motion: reduce) {
+  .chat-panel {
+    transition: none;
+  }
+}
+
+/* ===== Dark Mode Component Overrides ===== */
+[data-theme="dark"] body {
+  background: var(--color-bg);
+  color: var(--color-text);
+}
+
+[data-theme="dark"] .flashcard-front {
+  background: var(--color-card);
+  border-color: var(--color-border);
+}
+
+[data-theme="dark"] .flashcard-back {
+  background: var(--color-card-answer);
+  border-color: var(--color-border);
+}
+
+[data-theme="dark"] .chat-panel {
+  background: var(--color-card);
+  border-color: var(--color-border);
+}
+
+[data-theme="dark"] .topic-badge {
+  background: hsl(230 30% 25%);
+  color: hsl(230 60% 70%);
+}
+
+[data-theme="dark"] .markdown-content code {
+  background-color: hsl(220 15% 25%);
+}
+
+[data-theme="dark"] .markdown-content blockquote {
+  border-left-color: var(--color-border);
+  color: var(--color-text-muted);
+}
+
+[data-theme="dark"] ::-webkit-scrollbar-thumb {
+  background: hsl(220 10% 35%);
+}
+
+[data-theme="dark"] ::-webkit-scrollbar-thumb:hover {
+  background: hsl(220 10% 45%);
+}
+
+/* ===== Difficulty Badges (for multi-agent cards) ===== */
+.difficulty-badge {
+  font-size: 0.625rem;
+  padding: 0.125rem 0.5rem;
+  border-radius: 9999px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.025em;
+}
+
+.difficulty-basic {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.difficulty-intermediate {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.difficulty-advanced {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+[data-theme="dark"] .difficulty-basic {
+  background: hsl(140 25% 20%);
+  color: hsl(140 50% 65%);
+}
+
+[data-theme="dark"] .difficulty-intermediate {
+  background: hsl(40 30% 20%);
+  color: hsl(40 70% 65%);
+}
+
+[data-theme="dark"] .difficulty-advanced {
+  background: hsl(0 30% 20%);
+  color: hsl(0 60% 65%);
+}
+
+/* ===== Theme Toggle Button ===== */
+.theme-toggle {
   background: none;
   border: none;
-  color: #6b7280;
+  font-size: 1.25rem;
   cursor: pointer;
-  font-size: 0.85em;
-  padding: 0.25rem 0;
-  text-decoration: underline;
+  padding: 0.5rem;
+  border-radius: 0.5rem;
+  transition: background 0.2s;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
-.reasoning-toggle:hover {
-  color: #374151;
+.theme-toggle:hover {
+  background: var(--color-bg-secondary);
 }
 
-.reasoning-content {
-  background: #f9fafb;
-  border: 1px solid #e5e7eb;
-  border-radius: 0.375rem;
-  margin-top: 0.5rem;
-  padding: 0.75rem;
-  overflow-x: auto;
-}
-
-.reasoning-content pre {
-  margin: 0;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.85em;
-  white-space: pre-wrap;
-  word-wrap: break-word;
-  color: #6b7280;
-  background: transparent;
-  padding: 0;
+[data-theme="dark"] .theme-toggle:hover {
+  background: hsl(220 15% 25%);
 }
