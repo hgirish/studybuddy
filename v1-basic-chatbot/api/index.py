@@ -69,7 +69,7 @@ from .agents.tutor import create_tutor_agent, tutor_explain
 from .agents.card_generator import create_card_generator_agent, generate_cards, generate_single_card
 from .agents.quality_checker import create_quality_checker_agent, check_card_quality, check_cards_batch
 from .agents.supervisor import create_supervisor_agent, route_request, should_generate_cards
-import api.env_loader  # Runs immediately upon import
+
 
 import os
 POSTGRES_URL = os.getenv("POSTGRES_URL")
