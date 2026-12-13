@@ -10,7 +10,7 @@ New in v6:
 - Scheduler agent for due card management
 - Custom memory store for user preferences/struggles
 """
-import api.env_loader
+from . import env_loader
 from dotenv import load_dotenv
 from pathlib import Path
 from .services.background_generator import BackgroundGenerator, prefetch_status
