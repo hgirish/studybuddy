@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react'
 import Flashcard from './Flashcard'
 import LoadingDots from './LoadingDots'
+import ReviewButtons from './ReviewButtons'
 
 interface FlashcardData {
     question: string
@@ -16,8 +17,7 @@ interface StudyScreenProps {
     isFlipped: boolean
     isLoading: boolean
     onFlip: () => void
-    onGotIt: () => void
-    onStudyMore: () => void
+    onReview: (button: 'no' | 'took_a_sec' | 'yes') => void
     onOpenChat: () => void
     onBack: () => void
 }
@@ -27,8 +27,7 @@ export default function StudyScreen({
     isFlipped,
     isLoading,
     onFlip,
-    onGotIt,
-    onStudyMore,
+    onReview,
     onOpenChat,
     onBack,
 }: StudyScreenProps) {
@@ -71,7 +70,14 @@ export default function StudyScreen({
                     </svg>
                     <span>Back</span>
                 </button>
-                <h1 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Study Mode</h1>
+                <div className="flex items-center gap-2">
+                    <img
+                        src="/images/studybuddy-icon.png"
+                        alt=""
+                        className="w-6 h-6"
+                    />
+                    <h1 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Study Mode</h1>
+                </div>
                 <button
                     type="button"
                     onClick={toggleTheme}
@@ -96,23 +102,17 @@ export default function StudyScreen({
                 )}
             </div>
 
+            {/* Review prompt */}
+            {card && !isLoading && (
+                <div className="text-center text-sm font-medium text-gray-600 dark:text-gray-400 py-2">
+                    Did you remember this?
+                </div>
+            )}
+
             {/* Action buttons */}
             {card && !isLoading && (
                 <div className="p-4 border-t border-gray-200 dark:border-gray-700">
-                    <div className="flex gap-3 max-w-md mx-auto">
-                        <button
-                            onClick={onGotIt}
-                            className="flex-1 py-3 px-4 bg-green-600 text-white font-medium rounded-lg hover:bg-green-700 focus:ring-2 focus:ring-green-500 focus:ring-offset-2 transition-colors"
-                        >
-                            Got It
-                        </button>
-                        <button
-                            onClick={onStudyMore}
-                            className="flex-1 py-3 px-4 bg-blue-600 text-white font-medium rounded-lg hover:bg-blue-700 focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 transition-colors"
-                        >
-                            Study More
-                        </button>
-                    </div>
+                    <ReviewButtons onReview={onReview} disabled={isLoading} />
                     <p className="text-center text-xs text-gray-500 dark:text-gray-400 mt-2">
                         Press Space to flip card
                     </p>
