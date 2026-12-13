@@ -19,5 +19,7 @@ dependencies = [
     "langchain>=1.5.2",
     "langchain-groq>=1.2.1",
     "langchain-cloudflare>=0.4.4",
-   
+    "sqlalchemy>=2.1.9",
+    "psycopg[binary]>=3.3.10",
 ]
+

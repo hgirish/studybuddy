@@ -1,27 +1,60 @@
+"""StudyBuddy v6 - Agent Memory and Spaced Repetition.
+
+This is the main FastAPI application that orchestrates multiple specialized
+agents with persistence, memory, flashcard caching, and spaced repetition.
+
+New in v6:
+- SQLite persistence for all data
+- Content-addressed flashcard caching
+- SM-2 spaced repetition algorithm
+- Scheduler agent for due card management
+- Custom memory store for user preferences/struggles
+"""
+import api.env_loader
+from dotenv import load_dotenv
+from pathlib import Path
+from .services.background_generator import BackgroundGenerator, prefetch_status
+from .services.memory_store import MemoryStore
+from .services.spaced_repetition import quality_from_button
+from .services.flashcard_cache import (
+    get_or_generate_flashcards,
+    get_cache_stats,
+)
+from .database.connection import get_db, init_database, get_db_dependency
+from .agents.scheduler import (
+    create_scheduler_agent,
+    get_due_cards,
+    get_new_cards,
+    record_review,
+    get_study_stats,
+)
+from .agents.supervisor import (
+    create_supervisor_agent,
+    route_request,
+    should_generate_cards,
+)
+from .agents.quality_checker import (
+    create_quality_checker_agent,
+    check_cards_batch,
+)
+from .agents.card_generator import (
+    create_card_generator_agent,
+    generate_cards,
+    generate_single_card,
+)
+from .state import StudyBuddyState, create_initial_state
 import random
 import re
 from contextlib import asynccontextmanager
-from fastapi import HTTPException
-import asyncio
-from fastapi import BackgroundTasks
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-
-
-from pathlib import Path
-import os
-from dotenv import load_dotenv
 import numpy as np
 from typing import List, Tuple, Optional
-from pathlib import Path
 import threading
-import httpx
-
+from sqlalchemy.orm import Session
 from langchain_qdrant import QdrantVectorStore
-# from langchain_google_genai import GoogleGenerativeAIEmbeddings
-# from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, VectorParams
@@ -36,12 +69,23 @@ from .agents.tutor import create_tutor_agent, tutor_explain
 from .agents.card_generator import create_card_generator_agent, generate_cards, generate_single_card
 from .agents.quality_checker import create_quality_checker_agent, check_card_quality, check_cards_batch
 from .agents.supervisor import create_supervisor_agent, route_request, should_generate_cards
+import api.env_loader  # Runs immediately upon import
+
+import os
+POSTGRES_URL = os.getenv("POSTGRES_URL")
+print(f"POSTGRES_URL: {POSTGRES_URL}")
 
 
 # Load .env from parent directory (v1-basic-chatbot/)
 BASE_DIR = Path(__file__).resolve().parent.parent
-env_path = BASE_DIR / ".env"
-load_dotenv(env_path)
+
+
+# from langchain_google_genai import GoogleGenerativeAIEmbeddings
+# from langchain_google_genai import ChatGoogleGenerativeAI
+
+
+# Local imports (after dotenv loaded)
+
 
 # Check if running on Vercel
 IS_VERCEL = os.environ.get("VERCEL") == "1"
@@ -70,234 +114,21 @@ EMBEDDING_DIMENSION = 1024  # Adjust based on the embedding model used
 if not GROQ_API_KEY:
     raise ValueError("GROQ_API_KEY environment variable is not set")
 
-# Create the specialize agents
-tutor_llm = create_tutor_agent(MODEL)
-card_generator_llm = create_card_generator_agent(MODEL)
-quality_checker_llm = create_quality_checker_agent(MODEL)
-supervisor_llm = create_supervisor_agent(MODEL)
-
-
-def supervisor_node(state: StudyBuddyState) -> dict:
-    """Route the request to the appropriate agent."""
-    query = state.get("query", "")
-
-    context = {
-        "current_mode": state.get("current_mode", "learning"),
-        "pending_cards": state.get("pending_cards", []),
-        "card_context": state.get("card_context"),
-    }
-
-    # Check if we just got an explanation (for auto card generation)
-    if state.get("response") and should_generate_cards(state.get("response", "")):
-        context["recent_explanation"] = True
-
-    decision = route_request(supervisor_llm, query, context)
-
-    return {"next_agent": decision.get("next_agent", "respond")}
-
-
-def tutor_node(state: StudyBuddyState) -> dict:
-    """Have the Tutor explain a concept."""
-    query = state.get("query", "")
-
-    card_context = state.get("card_context")
-
-    # Search for relevant context
-    context = search_materials(query)
-
-    # Get the explanation
-    explanation = tutor_explain(tutor_llm, query, context, card_context)
-
-    return {"response": explanation, "current_topic": query[:50]}
-
-
-def card_generator_node(state: StudyBuddyState) -> dict:
-    """Generate flashcards."""
-    topic = state.get("current_topic", "AI Engineering")
-    explanation = state.get("response", "")
-
-    # Search for additional context
-    context = search_materials(topic)
-
-    # Generate cards
-    cards = generate_cards(card_generator_llm, topic, context, explanation)
-
-    return {"pending_cards": cards}
-
-
-def quality_checker_node(state: StudyBuddyState) -> dict:
-    """Check quality of pending cards."""
-    pending = state.get("pending_cards", [])
-
-    if not pending:
-        return {"pending_cards": [], "approved_cards": []}
-
-    # Check each card
-    approved = check_cards_batch(quality_checker_llm, pending)
-
-    return {"pending_cards": [], "approved_cards": approved}
-
-
-def respond_node(state: StudyBuddyState) -> dict:
-    """Final response node - just passes through."""
-    return {}
-
-
-def route_after_supervisor(state: StudyBuddyState) -> str:
-    """Route based on supervisor decision."""
-    next_agent = state.get("next_agent", "respond")
-
-    if next_agent in ["tutor", "card_generator", "quality_checker"]:
-        return next_agent
-
-    return "respond"
-
-
-def route_after_tutor(state: StudyBuddyState) -> str:
-    """After tutor, check if we should generate cards."""
-    response = state.get("response", "")
-    if should_generate_cards(response):
-        return "card_generator"
-
-    return "respond"
-
-
-def route_after_card_generator(state: StudyBuddyState) -> str:
-    """After generating cards, always check quality."""
-    pending = state.get("pending_cards", [])
-
-    if pending:
-        return "quality_checker"
-
-    return "respond"
-
-# ============================== Build the Multi-Agent Graph =================== #
-
-
-def build_studybuddy_graph():
-    """Build the complete multi-agent graph."""
-    graph = StateGraph(StudyBuddyState)
-
-    # Add nodes
-    graph.add_node("supervisor", supervisor_node)
-    graph.add_node("tutor", tutor_node)
-    graph.add_node("card_generator", card_generator_node)
-    graph.add_node("quality_checker", quality_checker_node)
-    graph.add_node("respond", respond_node)
-
-    # Entry point
-    graph.set_entry_point("supervisor")
-
-    # Supervisor routes to workers
-    graph.add_conditional_edges(
-        "supervisor",
-        route_after_supervisor,
-        {
-            "tutor": "tutor",
-            "card_generator": "card_generator",
-            "quality_checker": "quality_checker",
-            "respond": "respond"
-        },
-    )
-
-    # Tutor can trigger card generation
-    graph.add_conditional_edges(
-        "tutor",
-        route_after_tutor,
-        {
-            "card_generator": "card_generator",
-            "respond": "respond"
-        },
-    )
-
-    # Card generator always goes to quality checker
-    graph.add_conditional_edges(
-        "card_generator",
-        route_after_card_generator,
-        {
-            "quality_checker": "quality_checker",
-            "respond": "respond"
-        },
-    )
-
-    # Quality checker goes to respond
-    graph.add_edge("quality_checker", "respond")
-
-    # Respond ends the graph
-    graph.add_edge("respond", END)
-
-    return graph.compile()
-
-
-# Create the agent (will be initialized after indexing)
-studybuddy = None
-_initialized = False
-
-
-def ensure_initialized():
-    """Ensure documents are indexed and agent is ready. Thread-safe."""
-    global studybuddy, _initialized
-    if _initialized:
-        return
-
-    print("Initializing StudyBuddy v5...")
-    index_reference_guides()
-    studybuddy = build_studybuddy_graph()
-    _initialized = True
-    print("Multi-agent system ready")
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    print(f"lifespan: IS_VERCEL: {IS_VERCEL}")
-    if not IS_VERCEL:
-        # Local: use background thread for faster startup
-        def init():
-            ensure_initialized()
-
-        thread = threading.Thread(target=init, daemon=True)
-        thread.start()
-        print("Server started. Document indexing  running in background...")
-    yield
-
-
-# def get_embedding(text: str) -> list[float]:
-#     url = f"https://cloudflare.com{os.environ['CF_ACCOUNT_ID']}/ai/run/@cf/baai/bge-small-en-v1.5"
-#     response = httpx.post(
-#         url,
-#         headers={"Authorization": f"Bearer {os.environ['CF_API_TOKEN']}"},
-#         json={"text": [text]},
-#     )
-#     response.raise_for_status()
-#     return response.json()["result"]["data"][0]
-# embeddings = MistralAIEmbeddings(model="mistral-embed")
-# embeddings = HuggingFaceEndpointEmbeddings(
-#     model="BAAI/bge-small-en-v1.5",
-#     huggingfacehub_api_token=os.environ["HF_TOKEN"],
-# )
 account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
 api_token = os.environ.get("CLOUDFLARE_API_TOKEN")
 
 if not account_id or not api_token:
     raise ValueError("Missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN")
 
+# ============== Vector Store Setup ==============
+print(
+    f"Cloudflare api token: {repr(os.getenv("CLOUDFLARE_API_TOKEN", "")[:5])}")
 embeddings = CloudflareWorkersAIEmbeddings(
     account_id=account_id,
     api_token=api_token,
     model_name=EMBEDDING_MODEL,
 )
-# Note: Output vector size is 384 (update Qdrant's VectorParams size=384)
 
-
-# ============== RAG Implementation ==============
-
-
-# Initialize embeddings
-# embeddings = GoogleGenerativeAIEmbeddings(
-#     model=EMBEDDING_MODEL)
-
-# Create in-memory Qdrant client
-# qdrant_client = QdrantClient(":memory:")
 qdrant_url = os.environ.get("QDRANT_URL")
 qdrant_api_key = os.environ.get("QDRANT_API_KEY")
 if not qdrant_url or not qdrant_api_key:
@@ -308,7 +139,7 @@ qdrant_client = QdrantClient(
     api_key=qdrant_api_key,
 )
 
-COLLECTION_NAME = "ai_engineering_guides_v5"
+COLLECTION_NAME = "ai_engineering_guides_v6"
 
 if not qdrant_client.collection_exists(collection_name=COLLECTION_NAME):
     qdrant_client.create_collection(
@@ -324,77 +155,13 @@ vector_store = QdrantVectorStore(
     collection_name=COLLECTION_NAME,
     embedding=embeddings)
 
-
-def index_document(file_path: str, doc_name: str):
-    """Load, chunk, and index a document into the vector database."""
-    loader = TextLoader(file_path, encoding="utf-8")
-    documents = loader.load()
-
-    text_splitter = RecursiveCharacterTextSplitter(
-        chunk_size=500,
-        chunk_overlap=50,
-        length_function=len)
-    chunks = text_splitter.split_documents(documents)
-
-    for chunk in chunks:
-        chunk.metadata["source"] = doc_name
-
-    vector_store.add_documents(chunks)
-
-    return len(chunks)
-
-
-def search_materials(query: str, k: int = 4) -> str:
-    """Search the knowledge base for relevant content."""
-    results = vector_store.similarity_search(query, k=k)
-
-    if not results:
-        return ""
-
-    formatted = []
-    for doc in results:
-        source = doc.metadata.get("source", "Unknown")
-        formatted.append(f"[{source}]:\n{doc.page_content}")
-
-    return "\n\n---\n\n".join(formatted)
-
-
-# System prompt that defines the agent's behavior
-# SYSTEM_PROMPT = """You are StudyBuddy, an AI tutoring assistant helping students study Sherlock Holmes stories.
-
-# IMPORTANT: The student has uploaded study materials (Sherlock Holmes stories) that you MUST search
-# before answering questions about characters, plots, or events. Always use the search_materials tool
-# first for any question about:
-# - Characters (Holmes, Watson, Irene Adler, Moriarty, etc.)
-# - Story plots or mysteries
-# - Specific events or quotes
-# - Anything related to the study materials
-
-# Only answer from general knowledge for questions completely unrelated to the study materials
-# (like math questions or general facts).
-
-# When you search, cite which story the information comes from."""
-
-
-# def chunk_text(text: str, chunk_size: int = 500, overlap: int = 50) -> List[str]:
-#     words = text.split()
-#     chunks = []
-
-#     for i in range(0, len(words), chunk_size - overlap):
-#         chunk = words[i:i + chunk_size]
-#         chunks.append(' '.join(chunk))
-
-#     return chunks
-
-
-# tools = [search_materials]
-
-# agent = create_agent(model=MODEL, tools=tools, system_prompt=SYSTEM_PROMPT)
-
+# ============== Document Indexing ==============
 indexing_status = {"done": False, "count": 0, "chunks": 0, "current_file": ""}
 
 
 def index_reference_guides():
+    """Index all reference guide markdown files."""
+
     if qdrant_client.count(collection_name=COLLECTION_NAME).count > 0:
         indexing_status["done"] = True
         return indexing_status["chunks"]
@@ -448,43 +215,7 @@ def index_reference_guides():
 
     return total_chunks
 
-
-def index_all_documents():
-    if qdrant_client.count(collection_name=COLLECTION_NAME).count > 0:
-        indexing_status["done"] = True
-        return indexing_status["chunks"]
-
-    """"Index all documents from the documents directory."""
-    if indexing_status["done"]:
-        return indexing_status["chunks"]
-
-    documents_dir = BASE_DIR / "documents"
-    print(f"Looking for documents in: {documents_dir.resolve()}")
-    if not documents_dir.exists():
-        raise FileNotFoundError(
-            f"Documents directory not found: {documents_dir.resolve()}")
-    story_files = sorted(
-        list(documents_dir.glob("*.txt")) +
-        list(documents_dir.glob("*.md"))
-    )
-
-    print("Indexing stories...")
-    total_chunks = 0
-    for filepaht in story_files:
-        doc_name = filepaht.stem.replace("-", " ").replace("_", " ").title()
-        indexing_status["current_file"] = doc_name
-        num_chunks = index_document(str(filepaht), doc_name)
-        total_chunks += num_chunks
-        indexing_status["chunks"] = total_chunks
-        print(f"Indexed {num_chunks} chunks from {doc_name}.")
-
-    print(
-        f"\nTotal: {total_chunks} chunks indexed from {len(story_files)} stories")
-
-    indexing_status["done"] = True
-    indexing_status["count"] = len(story_files)
-    indexing_status["current_file"] = ""
-    return total_chunks
+# ============== Topic List Parsing ==============
 
 
 _cached_chapters = None
@@ -493,7 +224,7 @@ _cached_chapters = None
 def parse_topic_list() -> list[dict]:
     """Parse topic-list.md into structured chapter data. Cached after first call."""
     global _cached_chapters
-    if _cached_chapters:
+    if _cached_chapters is not None:
         return _cached_chapters
 
     topic_file = Path(__file__).parent.parent / "documents" / "topic-list.md"
@@ -530,7 +261,7 @@ def parse_topic_list() -> list[dict]:
             current_chapter["sections"].append(current_section)
             continue
 
-        # Match subtopic - subtopic text
+        # Match subtopic: - Subtopic text
         subtopic_match = re.match(r"^- (.+)$", line)
         if subtopic_match and current_section:
             current_section["subtopics"].append(
@@ -546,7 +277,7 @@ def parse_topic_list() -> list[dict]:
 
 
 def get_topics_for_scope(chapter_id: int, scope: str) -> list[dict]:
-    """ Get sections/topics for the given scope."""
+    """Get sections/topics for the given scope."""
     chapters = parse_topic_list()
     topics = []
 
@@ -562,20 +293,281 @@ def get_topics_for_scope(chapter_id: int, scope: str) -> list[dict]:
                     "chapter_id": chapter["id"],
                     "chapter_title": chapter["title"],
                     "section_name": section["name"],
-                    "subtopics": section["subtopics"]
+                    "subtopics": section["subtopics"],
                 }
             )
 
     return topics
 
-# @asynccontextmanager
-# async def lifespan(app: FastAPI):
-#     """Start background indexing on startup (runs once when server starts)."""
-#     # Start indexing in a background thread so API is responsive immediately
-#     thread = threading.Thread(target=index_all_documents, daemon=True)
-#     thread.start()
-#     print("Server started. Document indexing is running in the background...")
-#     yield
+# ============== Agent Setup ==============
+
+
+# Create the specialize agents
+tutor_llm = create_tutor_agent(MODEL)
+card_generator_llm = create_card_generator_agent(MODEL)
+quality_checker_llm = create_quality_checker_agent(MODEL)
+supervisor_llm = create_supervisor_agent(MODEL)
+scheduler_llm = create_scheduler_agent(MODEL)
+
+
+def search_materials(query: str, k: int = 4) -> str:
+    """Search the knowledge base for relevant content."""
+    try:
+        results = vector_store.similarity_search(query, k=k)
+    except ValueError as e:
+        # Qdrant can have shape mismatches if collection is corrupted
+        print(f"Vector store search error: {e}")
+        return ""
+
+    if not results:
+        return ""
+
+    formatted = []
+    for doc in results:
+        source = doc.metadata.get("source", "Unknown")
+        formatted.append(f"[{source}]:\n{doc.page_content}")
+
+    return "\n\n---\n\n".join(formatted)
+
+
+# Initialize background generator now that search_materials is defined
+background_generator = BackgroundGenerator(
+    card_generator_llm=card_generator_llm,
+    search_func=search_materials,
+    get_topics_func=get_topics_for_scope,
+)
+
+
+# ============== LangGraph Node Implementations ==============
+
+
+def supervisor_node(state: StudyBuddyState) -> dict:
+    """Route the request to the appropriate agent."""
+    query = state.get("query", "")
+
+    context = {
+        "current_mode": state.get("current_mode", "learning"),
+        "pending_cards": state.get("pending_cards", []),
+        "card_context": state.get("card_context"),
+        "due_cards_count": len(state.get("due_cards", [])),
+    }
+
+    # Check if we just got an explanation (for auto card generation)
+    if state.get("response") and should_generate_cards(state.get("response", "")):
+        context["recent_explanation"] = True
+
+    decision = route_request(supervisor_llm, query, context)
+
+    return {"next_agent": decision.get("next_agent", "respond")}
+
+
+def tutor_node(state: StudyBuddyState) -> dict:
+    """Have the Tutor explain a concept."""
+    query = state.get("query", "")
+
+    card_context = state.get("card_context")
+
+    # Search for relevant context
+    context = search_materials(query)
+
+    # Get the explanation
+    explanation = tutor_explain(tutor_llm, query, context, card_context)
+
+    return {"response": explanation, "current_topic": query[:50]}
+
+
+def card_generator_node(state: StudyBuddyState) -> dict:
+    """Generate flashcards with caching."""
+    topic = state.get("current_topic", "AI Engineering")
+    explanation = state.get("response", "")
+
+    # Search for additional context
+    context = search_materials(topic)
+
+    # Use caching service
+    with get_db() as db:
+        def generator_func(t, c):
+            return generate_cards(card_generator_llm, t, c, explanation)
+
+        cards, cache_hit = get_or_generate_flashcards(
+            topic=topic,
+            source_context=context,
+            generator_func=generator_func,
+            db=db,
+        )
+
+    return {"pending_cards": cards, "cache_hit": cache_hit}
+
+
+def quality_checker_node(state: StudyBuddyState) -> dict:
+    """Check quality of pending cards."""
+    pending = state.get("pending_cards", [])
+
+    if not pending:
+        return {"pending_cards": [], "approved_cards": []}
+
+    # Check each card
+    approved = check_cards_batch(quality_checker_llm, pending)
+
+    return {"pending_cards": [], "approved_cards": approved}
+
+
+def scheduler_node(state: StudyBuddyState) -> dict:
+    """Get due cards and study statistics."""
+    user_id = state.get("user_id", "default")
+
+    with get_db() as db:
+        due = get_due_cards(db, user_id, limit=10)
+        stats = get_study_stats(db, user_id)
+
+    return {
+        "due_cards": due,
+        "study_stats": stats,
+    }
+
+
+def respond_node(state: StudyBuddyState) -> dict:
+    """Final response node - just passes through."""
+    return {}
+
+
+def route_after_supervisor(state: StudyBuddyState) -> str:
+    """Route based on supervisor decision."""
+    next_agent = state.get("next_agent", "respond")
+
+    if next_agent in ["tutor", "card_generator", "quality_checker", "scheduler"]:
+        return next_agent
+
+    return "respond"
+
+
+def route_after_tutor(state: StudyBuddyState) -> str:
+    """After tutor, check if we should generate cards."""
+    response = state.get("response", "")
+    if should_generate_cards(response):
+        return "card_generator"
+
+    return "respond"
+
+
+def route_after_card_generator(state: StudyBuddyState) -> str:
+    """After generating cards, always check quality."""
+    pending = state.get("pending_cards", [])
+
+    if pending:
+        return "quality_checker"
+
+    return "respond"
+
+# ============================== Build the Multi-Agent Graph =================== #
+
+
+def build_studybuddy_graph():
+    """Build the complete multi-agent graph."""
+    graph = StateGraph(StudyBuddyState)
+
+    # Add nodes
+    graph.add_node("supervisor", supervisor_node)
+    graph.add_node("tutor", tutor_node)
+    graph.add_node("card_generator", card_generator_node)
+    graph.add_node("quality_checker", quality_checker_node)
+    graph.add_node("scheduler", scheduler_node)
+    graph.add_node("respond", respond_node)
+
+    # Entry point
+    graph.set_entry_point("supervisor")
+
+    # Supervisor routes to workers
+    graph.add_conditional_edges(
+        "supervisor",
+        route_after_supervisor,
+        {
+            "tutor": "tutor",
+            "card_generator": "card_generator",
+            "quality_checker": "quality_checker",
+            "scheduler": "scheduler",
+            "respond": "respond"
+        },
+    )
+
+    # Tutor can trigger card generation
+    graph.add_conditional_edges(
+        "tutor",
+        route_after_tutor,
+        {
+            "card_generator": "card_generator",
+            "respond": "respond"
+        },
+    )
+
+    # Card generator always goes to quality checker
+    graph.add_conditional_edges(
+        "card_generator",
+        route_after_card_generator,
+        {
+            "quality_checker": "quality_checker",
+            "respond": "respond"
+        },
+    )
+
+    # Quality checker goes to respond
+    graph.add_edge("quality_checker", "respond")
+
+    # Scheduler goes to respond
+    graph.add_edge("scheduler", "respond")
+
+    # Respond ends the graph
+    graph.add_edge("respond", END)
+
+    return graph.compile()
+
+
+# Create the agent (will be initialized after indexing)
+studybuddy = None
+_initialized = False
+_init_lock = threading.Lock()
+
+
+def ensure_initialized():
+    """Ensure documents are indexed and agent is ready. Thread-safe."""
+    global studybuddy, _initialized
+    if _initialized:
+        return
+
+    print("Initializing StudyBuddy v6...")
+
+    # Initialize database
+    init_database()
+
+    # Index documents
+    index_reference_guides()
+
+    # Build graph
+    studybuddy = build_studybuddy_graph()
+
+    _initialized = True
+    print("Multi-agent system with persistence ready")
+
+# ============== FastAPI Application ==============
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Initialize on startup for local development."""
+    print(f"lifespan: IS_VERCEL: {IS_VERCEL}")
+    if not IS_VERCEL:
+        # Local: use background thread for faster startup
+        def init():
+            ensure_initialized()
+
+            # After indexing completes, start prefetching Chapter 1
+            print("Starting background prefetch for Chapter 1...")
+            background_generator.start_prefetch(1)
+
+        thread = threading.Thread(target=init, daemon=True)
+        thread.start()
+        print("Server started. Document indexing  running in background...")
+    yield
 
 
 app = FastAPI(title="StudyBuddy API", version="1.0.0", lifespan=lifespan)
@@ -589,6 +581,8 @@ app.add_middleware(
     allow_headers=["*"]
 )
 
+# ============== Request/Response Models ==============
+
 
 class ChatRequest(BaseModel):
     message: str
@@ -599,12 +593,17 @@ class ChatRequest(BaseModel):
 
 class ChatResponse(BaseModel):
     reply: str
+    cards: list[dict] = []
+    cache_hit: bool = False
+    due_cards: list[dict] = []
+    study_stats: Optional[dict] = None
 
 
 class FlashCardRequest(BaseModel):
     chapter_id: int
     scope: str = "single"
     current_topic: Optional[str] = None
+    # For "Still Learning" to get a different card
     previous_question: Optional[str] = None
 
 
@@ -613,6 +612,58 @@ class FlashCardResponse(BaseModel):
     answer: str
     topic: str
     source: str
+    flashcard_id: Optional[str] = None
+
+
+class ReviewRequest(BaseModel):
+    flashcard_id: str
+    button: str  # "no", "took_a_sec", or "yes"
+    response_time_ms: Optional[int] = None
+
+
+class ReviewResponse(BaseModel):
+    flashcard_id: str
+    next_review: str
+    interval_days: int
+    ease_factor: float
+    message: str
+
+
+class DueCardsResponse(BaseModel):
+    due_cards: list[dict]
+    new_cards: list[dict]
+    stats: dict
+
+
+class StatsResponse(BaseModel):
+    total_reviews: int
+    cards_due_now: int
+    reviews_today: int
+    average_ease_factor: float
+    topic_performance: dict
+    struggle_areas: list[str]
+    unique_cards_studied: int
+
+
+class PrefetchRequest(BaseModel):
+    chapter_id: int
+
+
+class PrefetchResponse(BaseModel):
+    chapter_id: int
+    state: str  # "started", "already_in_progress", "already_completed", "no_topics"
+    total_topics: int
+    message: str
+
+
+class PrefetchStatusResponse(BaseModel):
+    chapter_id: int
+    state: str  # "idle", "in_progress", "completed", "error"
+    total_topics: int
+    completed_topics: int
+    current_topic: str
+    cards_generated: int
+    progress_percent: float
 
 
 @app.get("/api/build_index")
@@ -628,32 +679,44 @@ async def build_index(background_tasks: BackgroundTasks):
 @app.get("/api/status")
 async def get_status():
     """Check indexing status directly from Qdrant + in-progress state."""
-    try:
-        # Check if collection exists and get live point count from Qdrant
-        exists = await asyncio.to_thread(
-            qdrant_client.collection_exists, collection_name=COLLECTION_NAME
-        )
-        qdrant_chunks = 0
-        if exists:
-            count_res = await asyncio.to_thread(
-                qdrant_client.count, collection_name=COLLECTION_NAME, exact=True
-            )
-            qdrant_chunks = count_res.count
+    """Check indexing status. On Vercel, triggers initialization."""
+    if IS_VERCEL:
+        ensure_initialized()
 
-        # Sync local state if Qdrant already has persisted chunks from a prior run
-        is_complete = indexing_status["done"] or (
-            qdrant_chunks > 0 and not indexing_status["current_file"]
-        )
+    return {
+        "indexing_complete": indexing_status["done"],
+        "documents_indexed": indexing_status["count"],
+        "chunks_in_db": indexing_status["chunks"],
+        "current_file": indexing_status["current_file"],
+        "db_backend": "postgres",
+    }
 
-        return {
-            "indexing_complete": is_complete,
-            "documents_indexed": indexing_status["count"],
-            "chunks_in_db": qdrant_chunks or indexing_status["chunks"],
-            "current_file": indexing_status["current_file"],
-        }
-    except Exception as e:
-        raise HTTPException(
-            status_code=503, detail=f"Qdrant status check failed: {e}")
+    # try:
+    #     # Check if collection exists and get live point count from Qdrant
+    #     exists = await asyncio.to_thread(
+    #         qdrant_client.collection_exists, collection_name=COLLECTION_NAME
+    #     )
+    #     qdrant_chunks = 0
+    #     if exists:
+    #         count_res = await asyncio.to_thread(
+    #             qdrant_client.count, collection_name=COLLECTION_NAME, exact=True
+    #         )
+    #         qdrant_chunks = count_res.count
+
+    #     # Sync local state if Qdrant already has persisted chunks from a prior run
+    #     is_complete = indexing_status["done"] or (
+    #         qdrant_chunks > 0 and not indexing_status["current_file"]
+    #     )
+
+    #     return {
+    #         "indexing_complete": is_complete,
+    #         "documents_indexed": indexing_status["count"],
+    #         "chunks_in_db": qdrant_chunks or indexing_status["chunks"],
+    #         "current_file": indexing_status["current_file"],
+    #     }
+    # except Exception as e:
+    #     raise HTTPException(
+    #         status_code=503, detail=f"Qdrant status check failed: {e}")
 
 
 @app.get("/api/chapters")
@@ -682,24 +745,29 @@ def chat(request: ChatRequest):
             detail="Agent still initializing. Please wait for indexing to complete.",
         )
 
-    try:
-        # Build the initial state
-        initial_state = {
-            "query": request.message,
-            "messages": [],
-            "current_mode": "learning",
-            "pending_cards": [],
-            "approved_cards": [],
-            "current_topic": "",
-            "card_context": request.card_context,
-            "response": "",
-            "next_agent": None,
-        }
+    agent = studybuddy
+    if agent is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Agent still initializing. Please wait for indexing to complete.",
+        )
 
-        result = studybuddy.invoke(initial_state)
+    try:
+        # Build the initial state. (v6: includes user_id)
+        initial_state = create_initial_state(
+            query=request.message,
+            user_id="default",
+            card_context=request.card_context,
+        )
+
+        result = agent.invoke(initial_state)
 
         return ChatResponse(
             reply=result.get("response", "I couldn't generate a response."),
+            cards=result.get("approved_cards", []),
+            cache_hit=result.get("cache_hit", False),
+            due_cards=result.get("due_cards", []),
+            study_stats=result.get("study_stats"),
         )
     except Exception as e:
         raise HTTPException(
@@ -718,6 +786,9 @@ def generate_flashcard(request: FlashCardRequest):
         # On Vercel, initialize synchronously on first request
     if IS_VERCEL:
         ensure_initialized()
+    elif not indexing_status["done"]:
+        raise HTTPException(
+            status_code=503, detail="Still indexing documents.")
     elif studybuddy is None:
         raise HTTPException(
             status_code=503,
@@ -745,8 +816,47 @@ def generate_flashcard(request: FlashCardRequest):
     # Search for context
     context = search_materials(topic_name, k=4)
 
+    # First, check if we have cached cards for this topic
+    from .services.flashcard_cache import get_cached_flashcards
+    try:
+        with get_db() as db:
+            cached_cards = get_cached_flashcards(topic_name, context, db)
+
+            if cached_cards:
+                # Filter out the previous question if in "Still Learning" flow
+                available_cards = list(cached_cards)
+                if request.previous_question:
+                    available_cards = [
+                        c for c in cached_cards
+                        if getattr(c, "question", None) != request.previous_question
+                    ]
+                    # If no other cards available, skip cache and generate new via LLM
+                    if not available_cards:
+                        cached_cards = None  # Force LLM generation below
+
+                if cached_cards and available_cards:
+                    # Return a random cached card
+                    selected_card = random.choice(available_cards)
+                    flashcard_id = getattr(selected_card, "id", None)
+                    return FlashCardResponse(
+                        question=str(getattr(selected_card, "question", "")),
+                        answer=str(getattr(selected_card, "answer", "")),
+                        topic=topic_name,
+                        source="cache",
+                        flashcard_id=str(
+                            flashcard_id) if flashcard_id is not None else None,
+                    )
+
+    except Exception as e:
+        # Log cache lookup error but continue to LLM generation
+        print(f"Cache lookup error: {e}")
+
     card = generate_single_card(
-        card_generator_llm, topic_name, subtopics, context, request.previous_question
+        card_generator_llm,
+        topic_name,
+        subtopics,
+        context,
+        previous_question=request.previous_question or "",
     )
 
     if card is None:
@@ -758,11 +868,140 @@ def generate_flashcard(request: FlashCardRequest):
     if approved:
         card = approved[0]
 
+    # Save to database so we have an ID for spaced repetition tracking
+    from .services.flashcard_cache import cache_flashcards
+
+    try:
+        with get_db() as db:
+            saved_cards = cache_flashcards(
+                topic=topic_name,
+                source_context=context,
+                cards_data=[card],
+                db=db,
+                chapter_id=request.chapter_id,
+            )
+            first_saved_card = saved_cards[0] if saved_cards else None
+            saved_card_id = getattr(
+                first_saved_card, "id", None) if first_saved_card is not None else None
+            flashcard_id = str(
+                saved_card_id) if saved_card_id is not None else None
+    except Exception as e:
+        print(f"Failed to cache generated card: {e}")
+        flashcard_id = None
+
     return FlashCardResponse(
         question=card.get("question", ""),
         answer=card.get("answer", ""),
         topic=topic_name,
         source="rag" if context else "llm",
+        flashcard_id=flashcard_id,
+    )
+
+
+# ============== v6 Spaced Repetition Endpoints ==============
+
+def get_due_cards_endpoint(
+    limit: int = 10,
+    topic: Optional[str] = None,
+    include_new: bool = True,
+    db: Session = Depends(get_db_dependency),
+):
+    """Get flashcards due for review."""
+    due = get_due_cards(db, "default", limit, topic)
+    new = get_new_cards(db, "default", 5, topic) if include_new else []
+    stats = get_study_stats(db, "default")
+
+    return DueCardsResponse(due_cards=due, new_cards=new, stats=stats)
+
+
+@app.post("/api/review", response_model=ReviewResponse)
+def record_review_endpoint(
+    request: ReviewRequest,
+    db: Session = Depends(get_db_dependency),
+):
+    """Record a flashcard review result."""
+    # Convert button choice to SM-2 quality rating
+    quality = quality_from_button(request.button)
+
+    result = record_review(
+        db=db,
+        user_id="default",
+        flashcard_id=request.flashcard_id,
+        quality=quality,
+        response_time_ms=request.response_time_ms,
+    )
+
+    return ReviewResponse(
+        flashcard_id=result["flashcard_id"],
+        next_review=result["next_review"],
+        interval_days=result["interval_days"],
+        ease_factor=result["ease_factor"],
+        message=f"Next review in {result['interval_days']} days",
+    )
+
+
+@app.get("/api/stats", response_model=StatsResponse)
+def get_stats_endpoint(db: Session = Depends(get_db_dependency)):
+    """Get user study statistics."""
+    stats = get_study_stats(db, "default")
+    return StatsResponse(**stats)
+
+
+@app.get("/api/cache-stats")
+def get_cache_stats_endpoint(db: Session = Depends(get_db_dependency)):
+    """Get flashcard cache statistics."""
+    return get_cache_stats(db)
+
+
+# ============== Background Prefetch Endpoints ==============
+
+
+@app.post("/api/prefetch", response_model=PrefetchResponse)
+def start_prefetch(request: PrefetchRequest):
+    """Start background flashcard generation for a chapter.
+
+    Returns immediately. Use /api/prefetch-status/{chapter_id} to check progress.
+    """
+    if not indexing_status["done"]:
+        raise HTTPException(
+            status_code=503,
+            detail="Document indexing not complete. Please wait.",
+        )
+
+    result = background_generator.start_prefetch(request.chapter_id)
+    return PrefetchResponse(**result)
+
+
+@app.get("/api/prefetch-status/{chapter_id}", response_model=PrefetchStatusResponse)
+def get_prefetch_status(chapter_id: int):
+    """Get background generation progress for a chapter."""
+    status = prefetch_status.get(chapter_id)
+
+    if status is None:
+        return PrefetchStatusResponse(
+            chapter_id=chapter_id,
+            state="idle",
+            total_topics=0,
+            completed_topics=0,
+            current_topic="",
+            cards_generated=0,
+            progress_percent=0.0,
+        )
+
+    progress = (
+        status["completed_topics"] / status["total_topics"] * 100
+        if status["total_topics"] > 0
+        else 0
+    )
+
+    return PrefetchStatusResponse(
+        chapter_id=chapter_id,
+        state=status["state"],
+        total_topics=status["total_topics"],
+        completed_topics=status["completed_topics"],
+        current_topic=status.get("current_topic", ""),
+        cards_generated=status["cards_generated"],
+        progress_percent=round(progress, 1),
     )
 
 
