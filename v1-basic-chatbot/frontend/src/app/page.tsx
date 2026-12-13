@@ -189,15 +189,16 @@ export default function Home() {
         setChatOpen(false)
     }
 
-    const handleGotIt = () => {
-        // New random topic
-        fetchFlashcard()
-    }
-
-    const handleStudyMore = () => {
-        // Same topic, different question
-        if (currentCard) {
-            fetchFlashcard(currentCard.topic, currentCard.question)
+    const handleReview = (button: 'no' | 'took_a_sec' | 'yes') => {
+        // Fetch next card based on review result
+        if (button === 'no') {
+            // Same topic, different question
+            if (currentCard) {
+                fetchFlashcard(currentCard.topic, currentCard.question)
+            }
+        } else {
+            // New random topic
+            fetchFlashcard()
         }
     }
 
@@ -317,8 +318,7 @@ export default function Home() {
                         isFlipped={isFlipped}
                         isLoading={isLoading}
                         onFlip={handleFlip}
-                        onGotIt={handleGotIt}
-                        onStudyMore={handleStudyMore}
+                        onReview={handleReview}
                         onOpenChat={handleOpenChat}
                         onBack={handleBack}
                     />
