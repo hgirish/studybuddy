@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
 from ..database.models import Memory
+from ..llm_utils import parse_json_response
 
 
 class MemoryStore:
@@ -230,12 +231,6 @@ def extract_memories_from_conversation(
     response = llm.invoke(messages)
 
     try:
-        content = response.content.strip()
-        if content.startswith("```"):
-            content = content.split("```")[1]
-            if content.startswith("json"):
-                content = content[4:]
-            content = content.strip()
-        return json.loads(content)
+        return parse_json_response(response.content)
     except json.JSONDecodeError:
         return []

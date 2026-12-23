@@ -7,6 +7,7 @@ improvements or revisions.
 import json
 from langchain_groq import ChatGroq
 from langchain_core.messages import SystemMessage, HumanMessage
+from ..llm_utils import parse_json_response
 
 QUALITY_CHECKER_PROMPT = """You are StudyBuddy's Quality Checker,
 ensuring flashcards meet learning standards.
@@ -66,16 +67,7 @@ Provide your evaluation as JSON."""
     response = llm.invoke(messages)
 
     try:
-        content = response.content.strip()
-
-        # Handle markdown code blocks
-        if content.startswith("```"):
-            content = content.split("```")[1]
-            if content.startswith("json"):
-                content = content[4:]
-            content = content.strip()
-
-        evaluation = json.loads(content)
+        evaluation = parse_json_response(response.content)
 
         # Ensure required fields
         evaluation.setdefault("approved", False)

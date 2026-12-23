@@ -2,8 +2,8 @@ import type { Metadata } from 'next'
 import './globals.css'
 
 export const metadata: Metadata = {
-    title: 'StudyBuddy',
-    description: 'Your AI-powered study assistant',
+    title: 'StudyBuddy v7',
+    description: 'Your AI-powered study assistant with curriculum planning',
     icons: {
         icon: [
             { url: '/images/favicon.ico', sizes: 'any' },
@@ -23,7 +23,6 @@ const themeInitScript = `
     document.documentElement.setAttribute('data-theme', theme);
 })();
 `
-
 
 export default function RootLayout({
     children,

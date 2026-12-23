@@ -1,14 +1,22 @@
 'use client'
 
-import { useState, KeyboardEvent } from "react"
+import { useState, useEffect, KeyboardEvent } from 'react'
 
 interface ChatInputProps {
     onSend: (message: string) => void
     disabled: boolean
+    defaultValue?: string
 }
 
-export default function ChatInput({ onSend, disabled }: ChatInputProps) {
+export default function ChatInput({ onSend, disabled, defaultValue }: ChatInputProps) {
     const [value, setValue] = useState('')
+
+    // Update value when defaultValue changes
+    useEffect(() => {
+        if (defaultValue) {
+            setValue(defaultValue)
+        }
+    }, [defaultValue])
 
     const handleSend = () => {
         const trimmed = value.trim()
@@ -52,8 +60,6 @@ export default function ChatInput({ onSend, disabled }: ChatInputProps) {
                     <path d="M10.894 2.553a1 1 0 00-1.788 0l-7 14a1 1 0 001.169 1.409l5-1.429A1 1 0 009 15.571V11a1 1 0 112 0v4.571a1 1 0 00.725.962l5 1.428a1 1 0 001.17-1.408l-7-14z" />
                 </svg>
             </button>
-
-
         </div>
     )
 }

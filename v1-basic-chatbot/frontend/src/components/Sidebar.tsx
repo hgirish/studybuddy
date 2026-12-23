@@ -1,5 +1,7 @@
 'use client'
 
+import FocusAreas from './FocusAreas'
+
 interface Chapter {
     id: number
     title: string
@@ -13,13 +15,41 @@ interface AgentStatus {
     current_file: string
 }
 
+interface CurriculumModule {
+    id: string
+    title: string
+    description?: string
+    estimated_hours?: number
+    topics?: string[]
+    status?: 'pending' | 'in_progress' | 'completed'
+}
+
+interface Curriculum {
+    id: string
+    goal: string
+    modules: CurriculumModule[]
+    currentModule: CurriculumModule | null
+}
+
 interface SidebarProps {
     chapter: Chapter | null
     scope: 'single' | 'cumulative'
     agentStatus: AgentStatus | null
+    studyMode: 'chapter' | 'curriculum'
+    activeCurriculum: Curriculum | null
+    focusAreas: string[]
+    onChatAboutTopic: (topic: string) => void
 }
 
-export default function Sidebar({ chapter, scope, agentStatus }: SidebarProps) {
+export default function Sidebar({
+    chapter,
+    scope,
+    agentStatus,
+    studyMode,
+    activeCurriculum,
+    focusAreas,
+    onChatAboutTopic,
+}: SidebarProps) {
     return (
         <aside className="hidden sm:flex flex-col w-64 border-r border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 p-4">
             <div className="space-y-6">
@@ -28,7 +58,21 @@ export default function Sidebar({ chapter, scope, agentStatus }: SidebarProps) {
                     <h2 className="text-sm font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-2">
                         Currently Studying
                     </h2>
-                    {chapter ? (
+                    {studyMode === 'curriculum' && activeCurriculum ? (
+                        <div className="space-y-1">
+                            <p className="font-medium text-gray-900 dark:text-gray-100">
+                                Learning Path
+                            </p>
+                            <p className="text-sm text-gray-600 dark:text-gray-300 line-clamp-2">
+                                {activeCurriculum.goal}
+                            </p>
+                            {activeCurriculum.currentModule && (
+                                <p className="text-xs text-gray-500 dark:text-gray-400">
+                                    Module: {activeCurriculum.currentModule.title}
+                                </p>
+                            )}
+                        </div>
+                    ) : chapter ? (
                         <div className="space-y-1">
                             <p className="font-medium text-gray-900 dark:text-gray-100">
                                 Chapter {chapter.id}
@@ -54,10 +98,11 @@ export default function Sidebar({ chapter, scope, agentStatus }: SidebarProps) {
                         <div className="space-y-1">
                             <div className="flex items-center gap-2">
                                 <div
-                                    className={`w-2 h-2 rounded-full ${agentStatus.indexing_complete
+                                    className={`w-2 h-2 rounded-full ${
+                                        agentStatus.indexing_complete
                                             ? 'bg-green-500'
                                             : 'bg-amber-500 animate-pulse'
-                                        }`}
+                                    }`}
                                 />
                                 <span className="text-sm text-gray-600 dark:text-gray-300">
                                     {agentStatus.indexing_complete ? 'Ready' : 'Indexing...'}
@@ -74,6 +119,11 @@ export default function Sidebar({ chapter, scope, agentStatus }: SidebarProps) {
                         <p className="text-sm text-gray-500 dark:text-gray-400">Connecting...</p>
                     )}
                 </div>
+
+                {/* Focus Areas */}
+                {focusAreas.length > 0 && (
+                    <FocusAreas areas={focusAreas} onChatAboutTopic={onChatAboutTopic} />
+                )}
 
                 {/* Keyboard shortcuts */}
                 <div>

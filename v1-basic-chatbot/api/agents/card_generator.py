@@ -8,6 +8,7 @@ for easy parsing.
 import json
 from langchain_groq import ChatGroq
 from langchain_core.messages import SystemMessage, HumanMessage
+from ..llm_utils import parse_json_response
 
 CARD_GENERATOR_PROMPT = """You are StudyBuddy's Card Generator,
 specialized in creating focused, recallable flashcards.
@@ -104,16 +105,7 @@ Reference material:
 
             # Parse the JSON response
             try:
-                content = response.content.strip()
-
-                # Handle markdown code blocks
-                if content.startswith("```"):
-                    content = content.split("```")[1]
-                    if content.startswith("json"):
-                        content = content[4:]
-                    content = content.strip()
-
-                cards = json.loads(content)
+                cards = parse_json_response(response.content)
 
                 # Ensure it's a list
                 if isinstance(cards, dict):
@@ -200,16 +192,7 @@ Respond with JSON only:
     response = llm.invoke(messages)
 
     try:
-        content = response.content.strip()
-
-        # Handle markdown code blocks
-        if content.startswith("```"):
-            content = content.split("```")[1]
-            if content.startswith("json"):
-                content = content[4:]
-            content = content.strip()
-
-        card = json.loads(content)
+        card = parse_json_response(response.content)
         card["topic"] = topic
         return card
     except json.JSONDecodeError:
@@ -257,16 +240,7 @@ Output format - respond with ONLY a JSON array:
     response = llm.invoke(messages)
 
     try:
-        content = response.content.strip()
-
-        # Handle markdown code blocks
-        if content.startswith("```"):
-            content = content.split("```")[1]
-            if content.startswith("json"):
-                content = content[4:]
-            content = content.strip()
-
-        cards = json.loads(content)
+        cards = parse_json_response(response.content)
 
         # Ensure it's a list
         if isinstance(cards, dict):

@@ -8,6 +8,7 @@ tutoring, card generation, and quality checking.
 import json
 from langchain_groq import ChatGroq
 from langchain_core.messages import SystemMessage, HumanMessage
+from ..llm_utils import parse_json_response
 
 SUPERVISOR_PROMPT = """You are StudyBuddy's Learning Coordinator,
 orchestrating a team of specialized agents.
@@ -99,16 +100,7 @@ def route_request(
     response = llm.invoke(messages)
 
     try:
-        content = response.content.strip()
-
-        # Handle markdown code blocks
-        if content.startswith("```"):
-            content = content.split("```")[1]
-            if content.startswith("json"):
-                content = content[4:]
-            content = content.strip()
-
-        decision = json.loads(content)
+        decision = parse_json_response(response.content)
 
         # Validate next_agent
         valid_agents = ["tutor", "card_generator",

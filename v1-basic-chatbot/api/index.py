@@ -10,11 +10,14 @@ New in v6:
 - Scheduler agent for due card management
 - Custom memory store for user preferences/struggles
 """
+
 from . import env_loader
 from dotenv import load_dotenv
+from api.agents.curriculum_planner import create_curriculum_planner, generate_curriculum, generate_curriculum_flashcards
+
 from pathlib import Path
 from .services.background_generator import BackgroundGenerator, prefetch_status
-from .services.memory_store import MemoryStore
+from .services.memory_store import MemoryStore, extract_memories_from_conversation
 from .services.spaced_repetition import quality_from_button
 from .services.flashcard_cache import (
     get_or_generate_flashcards,
@@ -69,7 +72,42 @@ from .agents.tutor import create_tutor_agent, tutor_explain
 from .agents.card_generator import create_card_generator_agent, generate_cards, generate_single_card
 from .agents.quality_checker import create_quality_checker_agent, check_card_quality, check_cards_batch
 from .agents.supervisor import create_supervisor_agent, route_request, should_generate_cards
+from .agents.scheduler import (
+    create_scheduler_agent,
+    get_due_cards,
+    get_new_cards,
+    record_review,
+    get_study_stats,
+)
+from .agents.curriculum_planner import (
+    create_curriculum_planner,
+    generate_curriculum,
+    generate_curriculum_flashcards,
+    evaluate_checkpoint,
+    summarize_learning_progress,
+    get_session_context,
+    resume_study_session,
+    handle_learning_struggle,
+)
 
+from .services.flashcard_cache import (
+    get_or_generate_flashcards,
+    get_cache_stats,
+)
+from .services.spaced_repetition import quality_from_button
+from .services.memory_store import MemoryStore, extract_memories_from_conversation
+from .services.background_generator import BackgroundGenerator, prefetch_status
+from .services.curriculum_service import (
+    create_curriculum as create_curriculum_record,
+    get_user_curricula,
+    get_curriculum_by_id,
+    get_curriculum_progress,
+    update_curriculum_progress,
+    increment_module_attempts,
+    get_module_performance,
+    start_study_session,
+    end_study_session,
+)
 
 import os
 POSTGRES_URL = os.getenv("POSTGRES_URL")
@@ -102,7 +140,8 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 HF_TOKEN = os.getenv("HF_TOKEN")
 LANGSMITH_API_KEY = os.getenv("LANGSMITH_API_KEY")
 # MODEL = "google_genai:gemini-3.5-flash-lite"
-MODEL = "qwen/qwen3.8-27b"
+# MODEL = "qwen/qwen3.8-27b"
+MODEL = "openai/gpt-oss-120b"
 EMBEDDING_MODEL = "gemini-embedding-001"
 EMBEDDING_MODEL = "@cf/qwen/qwen3-embedding-0.6b"
 EMBEDDING_DIMENSION = 1024  # Adjust based on the embedding model used
@@ -308,6 +347,7 @@ card_generator_llm = create_card_generator_agent(MODEL)
 quality_checker_llm = create_quality_checker_agent(MODEL)
 supervisor_llm = create_supervisor_agent(MODEL)
 scheduler_llm = create_scheduler_agent(MODEL)
+curriculum_planner_llm = create_curriculum_planner(MODEL)
 
 
 def search_materials(query: str, k: int = 4) -> str:
@@ -339,6 +379,35 @@ background_generator = BackgroundGenerator(
 
 
 # ============== LangGraph Node Implementations ==============
+def format_memories_for_tutor(struggles: list[dict], preferences: list[dict]) -> str:
+    """Format user memories into context string for tutor.
+
+    Takes memories from the MemoryStore and formats them into a string
+    that can be injected into the tutor's system prompt.
+
+    Args:
+        struggles: List of struggle area memories
+        preferences: List of preference memories
+
+    Returns:
+        Formatted string for tutor context, or empty string if no memories
+    """
+    parts = []
+
+    if struggles:
+        struggle_topics = [s["value"].get(
+            "topic", s["key"]) for s in struggles]
+        parts.append(
+            f"Topics this student has struggled with: {', '.join(struggle_topics)}")
+
+    if preferences:
+        for pref in preferences:
+            if pref["key"] == "explanation_style":
+                parts.append(f"Preferred explanation style: {pref['value']}")
+            elif pref["key"] == "background":
+                parts.append(f"Student background: {pref['value']}")
+
+    return "\n".join(parts) if parts else ""
 
 
 def supervisor_node(state: StudyBuddyState) -> dict:
@@ -366,12 +435,40 @@ def tutor_node(state: StudyBuddyState) -> dict:
     query = state.get("query", "")
 
     card_context = state.get("card_context")
+    user_id = state.get("user_id", "default")
+
+    # Load user memories to personalize the explanation
+    with get_db() as db:
+        memory_store = MemoryStore(db)
+        struggles = memory_store.search(
+            user_id, namespace="struggles", limit=5)
+        preferences = memory_store.search(
+            user_id, namespace="preferences", limit=3)
+
+    # format memories for context injection
+    memory_context = format_memories_for_tutor(struggles, preferences)
 
     # Search for relevant context
     context = search_materials(query)
 
     # Get the explanation
-    explanation = tutor_explain(tutor_llm, query, context, card_context)
+    explanation = tutor_explain(
+        tutor_llm, query, context, card_context, memory_context)
+
+    # Extract memorable insights from this conversation (synchronous)
+    conversation_text = f"Student asked: {query}\n\nTutor explained: {explanation}"
+
+    with get_db() as db:
+        memory_store = MemoryStore(db)
+        memories = extract_memories_from_conversation(
+            conversation_text, tutor_llm)
+        for memory in memories:
+            memory_store.put(
+                user_id=user_id,
+                namespace=memory.get("namespace", "background"),
+                key=memory.get("key", "unknown"),
+                value=memory.get("value", {}),
+            )
 
     return {"response": explanation, "current_topic": query[:50]}
 
@@ -1002,6 +1099,431 @@ def get_prefetch_status(chapter_id: int):
         current_topic=status.get("current_topic", ""),
         cards_generated=status["cards_generated"],
         progress_percent=round(progress, 1),
+    )
+
+
+# ============== v7 Curriculum Endpoints ==============
+
+class CurriculumRequest(BaseModel):
+    goal: str
+    current_knowledge: list[str] = []
+    weekly_hours: int = 10
+
+
+class CurriculumResponse(BaseModel):
+    curriculum_id: str
+    curriculum: dict
+    flashcards_generated: int
+    estimated_duration_weeks: int
+
+
+class CurriculumProgressResponse(BaseModel):
+    curriculum_id: str
+    goal: str
+    progress_percentage: float
+    current_module: Optional[dict]
+    completed_modules: list[str]
+    status: str
+
+
+class ResumeSessionRequest(BaseModel):
+    curriculum_id: str
+
+
+class ResumeSessionResponse(BaseModel):
+    message: str
+    action: str
+    context: dict
+    review_topics: list[str] = []
+
+
+class CheckpointRequest(BaseModel):
+    curriculum_id: str
+    module_id: Optional[str] = None  # None = current module
+
+
+class CheckpointResponse(BaseModel):
+    passed: bool
+    confidence: float
+    feedback: str
+    recommendations: list[str]
+    next_action: str
+    metrics: dict
+
+
+@app.post("/api/curriculum", response_model=CurriculumResponse)
+def create_curriculum_endpoint(
+    request: CurriculumRequest,
+    db: Session = Depends(get_db_dependency),
+):
+    """Generate a personalized learning curriculum.
+
+    Creates a structured curriculum using backward chaining, then
+    generates flashcards for the first module (hybrid strategy).
+    """
+
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        raise HTTPException(
+            status_code=500, detail="GROQ_API_KEY not configured")
+
+    if IS_VERCEL:
+        ensure_initialized()
+
+    # Search for relevant context
+    context = search_materials(request.goal, k=6)
+
+    # Generate curriculum using backward chaining
+    curriculum_data = generate_curriculum(
+        curriculum_planner_llm,
+        goal=request.goal,
+        current_knowledge=request.current_knowledge,
+        available_time_hours=request.weekly_hours,
+        context=context,
+    )
+
+    if "error" in curriculum_data:
+        raise HTTPException(status_code=500, detail=curriculum_data["error"])
+
+    # Save curriculum to database
+    curriculum = create_curriculum_record(
+        db=db,
+        user_id="default",
+        goal=curriculum_data.get("goal", request.goal),
+        curriculum_data=curriculum_data,
+        weekly_hours=request.weekly_hours,
+    )
+
+    # Generate flashcards for first module (hybrid strategy)
+    card_results = generate_curriculum_flashcards(
+        curriculum=curriculum_data,
+        card_generator_llm=card_generator_llm,
+        search_func=search_materials,
+        db=db,
+        module_id=None,  # First module only
+    )
+
+    return CurriculumResponse(
+        curriculum_id=curriculum.id,
+        curriculum=curriculum_data,
+        flashcards_generated=card_results.get("total_cards", 0),
+        estimated_duration_weeks=curriculum_data.get(
+            "estimated_duration_weeks", 8),
+    )
+
+
+@app.get("/api/curriculum/{curriculum_id}", response_model=CurriculumProgressResponse)
+def get_curriculum_endpoint(
+    curriculum_id: str,
+    db: Session = Depends(get_db_dependency),
+):
+    """Get progress on a specific curriculum."""
+    curriculum = get_curriculum_by_id(db, curriculum_id)
+    if not curriculum:
+        raise HTTPException(status_code=404, detail="Curriculum not found")
+
+    progress = get_curriculum_progress(db, curriculum_id, "default")
+
+    # Get current module details
+    current_module = None
+    if progress and progress.current_module_id:
+        for m in curriculum.curriculum_data.get("modules", []):
+            if m.get("id") == progress.current_module_id:
+                current_module = m
+                break
+
+    return CurriculumProgressResponse(
+        curriculum_id=curriculum.id,
+        goal=curriculum.goal,
+        progress_percentage=progress.progress_percentage if progress else 0,
+        current_module=current_module,
+        completed_modules=progress.completed_modules if progress else [],
+        status=curriculum.status,
+    )
+
+
+@app.get("/api/curricula")
+def list_curricula_endpoint(db: Session = Depends(get_db_dependency)):
+    """List all curricula for the current user."""
+    curricula = get_user_curricula(db, "default")
+    return {"curricula": curricula}
+
+
+@app.post("/api/curriculum/resume", response_model=ResumeSessionResponse)
+def resume_curriculum_endpoint(
+    request: ResumeSessionRequest,
+    db: Session = Depends(get_db_dependency),
+):
+    """Resume studying a curriculum with appropriate context."""
+    curriculum = get_curriculum_by_id(db, request.curriculum_id)
+    if not curriculum:
+        raise HTTPException(status_code=404, detail="Curriculum not found")
+
+    result = resume_study_session(
+        user_id="default",
+        curriculum_id=request.curriculum_id,
+        db=db,
+        llm=curriculum_planner_llm,
+    )
+
+    return ResumeSessionResponse(
+        message=result.get("message", "Welcome back!"),
+        action=result.get("action", "continue"),
+        context=result.get("context", {}),
+        review_topics=result.get("review_topics", []),
+    )
+
+
+@app.post("/api/curriculum/checkpoint", response_model=CheckpointResponse)
+def evaluate_checkpoint_endpoint(
+    request: CheckpointRequest,
+    db: Session = Depends(get_db_dependency),
+):
+    """Evaluate a module checkpoint to determine if student can advance."""
+    curriculum = get_curriculum_by_id(db, request.curriculum_id)
+    if not curriculum:
+        raise HTTPException(status_code=404, detail="Curriculum not found")
+
+    progress = get_curriculum_progress(db, request.curriculum_id, "default")
+    if not progress:
+        raise HTTPException(
+            status_code=400, detail="No progress found for curriculum")
+
+    # Determine module to evaluate
+    module_id = request.module_id or progress.current_module_id
+    if not module_id:
+        raise HTTPException(status_code=400, detail="No module to evaluate")
+
+    # Find the module
+    current_module = None
+    for m in curriculum.curriculum_data.get("modules", []):
+        if m.get("id") == module_id:
+            current_module = m
+            break
+
+    if not current_module:
+        raise HTTPException(status_code=404, detail="Module not found")
+
+    # Get performance metrics
+    performance = get_module_performance(
+        db, "default", current_module.get("topics", [])
+    )
+
+    # Evaluate checkpoint
+    result = evaluate_checkpoint(
+        curriculum_planner_llm,
+        current_module,
+        performance,
+    )
+
+    # Determine next action
+    if result.get("passed"):
+        next_action = "advance"
+    else:
+        attempts = increment_module_attempts(
+            db, request.curriculum_id, "default", module_id
+        )
+        struggle = handle_learning_struggle(
+            curriculum.curriculum_data, current_module, attempts, curriculum_planner_llm
+        )
+        next_action = struggle.get("action", "reinforce")
+
+    return CheckpointResponse(
+        passed=result.get("passed", False),
+        confidence=result.get("confidence", 0.5),
+        feedback=result.get("feedback", ""),
+        recommendations=result.get("recommendations", []),
+        next_action=next_action,
+        metrics=result.get("metrics", {}),
+    )
+
+
+@app.post("/api/curriculum/{curriculum_id}/module/{module_id}/flashcards")
+def generate_module_flashcards_endpoint(
+    curriculum_id: str,
+    module_id: str,
+    db: Session = Depends(get_db_dependency),
+):
+    """Generate flashcards for a specific module (on-demand)."""
+    curriculum = get_curriculum_by_id(db, curriculum_id)
+    if not curriculum:
+        raise HTTPException(status_code=404, detail="Curriculum not found")
+
+    # Find the module
+    module = None
+    for m in curriculum.curriculum_data.get("modules", []):
+        if m.get("id") == module_id:
+            module = m
+            break
+
+    if not module:
+        raise HTTPException(status_code=404, detail="Module not found")
+
+    # Generate flashcards
+    result = generate_curriculum_flashcards(
+        curriculum=curriculum.curriculum_data,
+        card_generator_llm=card_generator_llm,
+        search_func=search_materials,
+        db=db,
+        module_id=module_id,
+    )
+
+    return {
+        "module_id": module_id,
+        "cards_generated": result.get("total_cards", 0),
+        "module_info": result.get("modules", {}).get(module_id, {}),
+    }
+
+
+class CurriculumFlashcardRequest(BaseModel):
+    curriculum_id: str
+    module_id: Optional[str] = None  # None = current module
+    current_topic: Optional[str] = None  # For "Still Learning" flow
+    previous_question: Optional[str] = None
+
+
+@app.post("/api/curriculum/flashcard", response_model=FlashCardResponse)
+def get_curriculum_flashcard(
+    request: CurriculumFlashcardRequest,
+    db: Session = Depends(get_db_dependency),
+):
+    """Get a flashcard from the current curriculum module.
+
+    Returns a random flashcard from the module's topics, prioritizing
+    spaced repetition (due cards) when available.
+    """
+    # 1. Get curriculum and progress
+    curriculum = get_curriculum_by_id(db, request.curriculum_id)
+    if not curriculum:
+        raise HTTPException(status_code=404, detail="Curriculum not found")
+
+    progress = get_curriculum_progress(db, request.curriculum_id, "default")
+
+    # 2. Determine module to use
+    module_id = request.module_id
+    if not module_id and progress:
+        module_id = progress.current_module_id
+
+    # Find the module
+    current_module = None
+    modules = curriculum.curriculum_data.get("modules", [])
+    if module_id:
+        for m in modules:
+            if m.get("id") == module_id:
+                current_module = m
+                break
+
+    # Fallback to first module if no current module
+    if not current_module and modules:
+        current_module = modules[0]
+
+    if not current_module:
+        raise HTTPException(status_code=400, detail="No modules in curriculum")
+
+    # 3. Get module's topics
+    module_topics = current_module.get("topics", [])
+    if not module_topics:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No topics defined for module: {current_module.get('title')}"
+        )
+
+    # 4. Try to find flashcards by topic
+    from .database.models import Flashcard
+
+    # Build query for flashcards matching any of the module's topics
+    topic_filter = module_topics if isinstance(
+        module_topics, list) else [module_topics]
+
+    # First try due cards (spaced repetition)
+    due_cards = get_due_cards(db, "default", limit=20,
+                              topic_filter=topic_filter)
+
+    if due_cards:
+        # Filter out previous question if in "Still Learning" flow
+        available_cards = due_cards
+        if request.previous_question:
+            available_cards = [
+                c for c in due_cards if c.get("question") != request.previous_question
+            ]
+
+        if available_cards:
+            selected = random.choice(available_cards)
+            return FlashCardResponse(
+                question=selected.get("question", ""),
+                answer=selected.get("answer", ""),
+                topic=selected.get("topic", module_topics[0]),
+                source="curriculum",
+                flashcard_id=selected.get("flashcard_id"),
+            )
+
+    # Then try new cards (not yet reviewed)
+    new_cards = get_new_cards(db, "default", limit=20,
+                              topic_filter=topic_filter)
+
+    if new_cards:
+        available_cards = new_cards
+        if request.previous_question:
+            available_cards = [
+                c for c in new_cards if c.get("question") != request.previous_question
+            ]
+
+        if available_cards:
+            selected = random.choice(available_cards)
+            return FlashCardResponse(
+                question=selected.get("question", ""),
+                answer=selected.get("answer", ""),
+                topic=selected.get("topic", module_topics[0]),
+                source="curriculum",
+                flashcard_id=selected.get("flashcard_id"),
+            )
+
+    # 5. No cards found - generate on-demand
+    # Pick a random topic from the module
+    selected_topic = request.current_topic if request.current_topic in module_topics else random.choice(
+        module_topics)
+
+    context = search_materials(selected_topic, k=4)
+
+    card = generate_single_card(
+        card_generator_llm,
+        selected_topic,
+        [],  # No subtopics for curriculum
+        context,
+        previous_question=request.previous_question,
+    )
+
+    if card is None:
+        raise HTTPException(
+            status_code=500, detail="Failed to generate flashcard")
+
+    # Quality check
+    approved = check_cards_batch(quality_checker_llm, [card])
+    if approved:
+        card = approved[0]
+
+    # Save to database
+    from .services.flashcard_cache import cache_flashcards
+
+    try:
+        saved_cards = cache_flashcards(
+            topic=selected_topic,
+            source_context=context,
+            cards_data=[card],
+            db=db,
+            chapter_id=None,  # Curriculum cards don't belong to chapters
+        )
+        flashcard_id = saved_cards[0].id if saved_cards else None
+    except Exception as e:
+        print(f"Failed to cache generated card: {e}")
+        flashcard_id = None
+
+    return FlashCardResponse(
+        question=card.get("question", ""),
+        answer=card.get("answer", ""),
+        topic=selected_topic,
+        source="curriculum-generated",
+        flashcard_id=flashcard_id,
     )
 
 

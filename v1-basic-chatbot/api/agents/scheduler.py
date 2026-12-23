@@ -17,8 +17,11 @@ from langchain_core.messages import SystemMessage, HumanMessage
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 
+from api.services.memory_store import MemoryStore
+
 from ..database.models import CardReview, Flashcard, User
 from ..services.spaced_repetition import calculate_sm2, get_priority_score
+from ..llm_utils import parse_json_response
 
 MODEL = "qwen/qwen3.8-27b"
 
@@ -288,6 +291,25 @@ def get_study_stats(db: Session, user_id: str = "default") -> dict:
         if stats["total"] >= 3 and stats["correct"] / stats["total"] < 0.6
     ]
 
+    # Persist struggle areas to memory for cross-mode ingegration
+    # This allows tutoring to know what the user struggles with in practice
+    memory_store = MemoryStore(db)
+    for topic in struggle_topics:
+        stats = topic_stats[topic]
+        accuracy = stats["correct"] / stats["total"]
+        memory_store.put(
+            user_id=user_id,
+            namespace="struggles",
+            key=topic.lower().replace(" ", "_"),
+            value={
+                "topic": topic,
+                "accuracy": round(accuracy, 2),
+                "total_reviews": stats["total"],
+                "correct_reviews": stats["correct"],
+                "identified_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+
     # Unique cards studied
     unique_cards = len(set(r.flashcard_id for r, _ in reviews_with_cards))
 
@@ -352,25 +374,7 @@ Respond with JSON:
     response = llm.invoke(messages)
 
     try:
-        content = response.content
-        if isinstance(content, list):
-            content_parts = []
-            for block in content:
-                if isinstance(block, str):
-                    content_parts.append(block)
-                elif isinstance(block, dict) and isinstance(block.get("text"), str):
-                    content_parts.append(block["text"])
-            content = "".join(content_parts)
-        elif not isinstance(content, str):
-            content = str(content)
-        content = content.strip()
-        # Handle markdown code blocks
-        if content.startswith("```"):
-            content = content.split("```")[1]
-            if content.startswith("json"):
-                content = content[4:]
-            content = content.strip()
-        return json.loads(content)
+        return parse_json_response(response.content)
     except json.JSONDecodeError:
         # Fallback recommendation
         return {

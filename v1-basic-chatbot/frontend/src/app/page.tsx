@@ -5,6 +5,7 @@ import HomeScreen from '../components/HomeScreen'
 import StudyScreen from '../components/StudyScreen'
 import ChatPanel from '../components/ChatPanel'
 import Sidebar from '../components/Sidebar'
+import CurriculumModal from '../components/CurriculumModal'
 
 // Types
 interface Chapter {
@@ -18,6 +19,7 @@ interface Flashcard {
     answer: string
     topic: string
     source: 'rag' | 'llm'
+    flashcard_id?: string
 }
 
 interface ChatMessage {
@@ -33,6 +35,24 @@ interface AgentStatus {
     chunks_in_db: number
     current_file: string
 }
+
+interface CurriculumModule {
+    id: string
+    title: string
+    description?: string
+    estimated_hours?: number
+    topics?: string[]
+    status?: 'pending' | 'in_progress' | 'completed'
+}
+
+interface Curriculum {
+    id: string
+    goal: string
+    modules: CurriculumModule[]
+    currentModule: CurriculumModule | null
+}
+
+type StudyMode = 'chapter' | 'curriculum'
 
 export default function Home() {
     // Navigation state
@@ -52,9 +72,17 @@ export default function Home() {
     const [chatOpen, setChatOpen] = useState(false)
     const [chatMessages, setChatMessages] = useState<ChatMessage[]>([])
     const [isChatLoading, setIsChatLoading] = useState(false)
+    const [chatPrefill, setChatPrefill] = useState('')
 
     // Status state
     const [agentStatus, setAgentStatus] = useState<AgentStatus | null>(null)
+
+    // Curriculum state (v7)
+    const [studyMode, setStudyMode] = useState<StudyMode>('chapter')
+    const [activeCurriculum, setActiveCurriculum] = useState<Curriculum | null>(null)
+    const [curriculumModalOpen, setCurriculumModalOpen] = useState(false)
+    const [focusAreas, setFocusAreas] = useState<string[]>([])
+    const [isCreatingCurriculum, setIsCreatingCurriculum] = useState(false)
 
     // Get current chapter object
     const currentChapter = chapters.find((c) => c.id === selectedChapter) || null
@@ -109,6 +137,39 @@ export default function Home() {
                 .catch((err) => console.error('Failed to load chapters:', err))
         }
     }, [agentStatus?.indexing_complete, chapters.length])
+
+    // Load saved curriculum from localStorage on mount
+    useEffect(() => {
+        const saved = localStorage.getItem('studybuddy-curriculum')
+        if (saved) {
+            try {
+                const curriculum = JSON.parse(saved) as Curriculum
+                setActiveCurriculum(curriculum)
+            } catch (err) {
+                console.error('Failed to parse saved curriculum:', err)
+                localStorage.removeItem('studybuddy-curriculum')
+            }
+        }
+    }, [])
+
+    // Fetch focus areas (struggle topics) when agent is ready
+    const fetchFocusAreas = useCallback(async () => {
+        try {
+            const res = await fetch('/api/stats')
+            if (res.ok) {
+                const data = await res.json()
+                setFocusAreas(data.struggle_areas || [])
+            }
+        } catch (err) {
+            console.error('Failed to fetch focus areas:', err)
+        }
+    }, [])
+
+    useEffect(() => {
+        if (agentStatus?.indexing_complete) {
+            fetchFocusAreas()
+        }
+    }, [agentStatus?.indexing_complete, fetchFocusAreas])
 
     // Keyboard shortcuts
     useEffect(() => {
@@ -176,8 +237,97 @@ export default function Home() {
         [selectedChapter, scope]
     )
 
+    // Fetch curriculum flashcard
+    const fetchCurriculumFlashcard = useCallback(
+        async (currentTopic?: string, previousQuestion?: string) => {
+            if (!activeCurriculum) return
+
+            setIsLoading(true)
+            setIsFlipped(false)
+
+            try {
+                const res = await fetch('/api/curriculum/flashcard', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        curriculum_id: activeCurriculum.id,
+                        current_topic: currentTopic,
+                        previous_question: previousQuestion,
+                    }),
+                })
+
+                if (res.ok) {
+                    const data = await res.json()
+                    setCurrentCard(data)
+                } else {
+                    console.error('Curriculum flashcard fetch failed:', res.status)
+                }
+            } catch (err) {
+                console.error('Curriculum flashcard fetch error:', err)
+            } finally {
+                setIsLoading(false)
+            }
+        },
+        [activeCurriculum]
+    )
+
+    // Create curriculum
+    const handleCreateCurriculum = async (goal: string, weeklyHours: number): Promise<Curriculum | null> => {
+        setIsCreatingCurriculum(true)
+
+        try {
+            const res = await fetch('/api/curriculum', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ goal, weekly_hours: weeklyHours }),
+            })
+
+            if (res.ok) {
+                const data = await res.json()
+                // API returns { curriculum_id, curriculum: { goal, modules, ... } }
+                const curriculumData = data.curriculum || {}
+                const curriculum: Curriculum = {
+                    id: data.curriculum_id,
+                    goal: curriculumData.goal || goal,
+                    modules: curriculumData.modules || [],
+                    currentModule: curriculumData.modules?.[0] || null,
+                }
+                setActiveCurriculum(curriculum)
+                localStorage.setItem('studybuddy-curriculum', JSON.stringify(curriculum))
+                return curriculum
+            } else {
+                const errorData = await res.text();
+                console.error('Curriculum creation failed-:', res.status, errorData);
+
+                return null
+            }
+        } catch (err) {
+            console.error('Curriculum creation error:', err)
+            return null
+        } finally {
+            setIsCreatingCurriculum(false)
+        }
+    }
+
+    // Start curriculum study mode
+    const handleStartCurriculumStudy = () => {
+        setStudyMode('curriculum')
+        setCurriculumModalOpen(false)
+        setCurrentScreen('study')
+        fetchCurriculumFlashcard()
+    }
+
+    // Clear curriculum and return to chapter mode
+    const handleClearCurriculum = () => {
+        setActiveCurriculum(null)
+        setStudyMode('chapter')
+        localStorage.removeItem('studybuddy-curriculum')
+        setCurriculumModalOpen(false)
+    }
+
     // Handlers
     const handleStartStudy = () => {
+        setStudyMode('chapter')
         setCurrentScreen('study')
         fetchFlashcard()
     }
@@ -189,16 +339,38 @@ export default function Home() {
         setChatOpen(false)
     }
 
-    const handleReview = (button: 'no' | 'took_a_sec' | 'yes') => {
-        // Fetch next card based on review result
-        if (button === 'no') {
-            // Same topic, different question
-            if (currentCard) {
-                fetchFlashcard(currentCard.topic, currentCard.question)
+    const handleReview = async (button: 'no' | 'took_a_sec' | 'yes') => {
+        // Record review for spaced repetition
+        if (currentCard?.flashcard_id) {
+            try {
+                await fetch('/api/review', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        flashcard_id: currentCard.flashcard_id,
+                        button,
+                    }),
+                })
+                // Refresh focus areas after review
+                fetchFocusAreas()
+            } catch (err) {
+                console.error('Failed to record review:', err)
+            }
+        }
+
+        // Fetch next card based on study mode and review result
+        if (studyMode === 'curriculum') {
+            if (button === 'no' && currentCard) {
+                fetchCurriculumFlashcard(currentCard.topic, currentCard.question)
+            } else {
+                fetchCurriculumFlashcard()
             }
         } else {
-            // New random topic
-            fetchFlashcard()
+            if (button === 'no' && currentCard) {
+                fetchFlashcard(currentCard.topic, currentCard.question)
+            } else {
+                fetchFlashcard()
+            }
         }
     }
 
@@ -214,7 +386,16 @@ export default function Home() {
         setChatOpen(false)
     }
 
+    // Open chat with a pre-filled message about a focus area topic
+    const handleChatAboutTopic = (topic: string) => {
+        setChatPrefill(`Can you help me understand "${topic}" better? I've been struggling with this concept.`)
+        setChatOpen(true)
+    }
+
     const handleSendMessage = async (message: string) => {
+        // Clear prefill after sending
+        setChatPrefill('')
+
         // Add user message
         const userMsgId = `user-${Date.now()}`
         const assistantMsgId = `assistant-${Date.now()}`
@@ -296,6 +477,10 @@ export default function Home() {
                     chapter={currentChapter}
                     scope={scope}
                     agentStatus={agentStatus}
+                    studyMode={studyMode}
+                    activeCurriculum={activeCurriculum}
+                    focusAreas={focusAreas}
+                    onChatAboutTopic={handleChatAboutTopic}
                 />
             )}
 
@@ -311,6 +496,8 @@ export default function Home() {
                         onStart={handleStartStudy}
                         disabled={!agentStatus?.indexing_complete}
                         statusMessage={getStatusMessage()}
+                        activeCurriculum={activeCurriculum}
+                        onOpenCurriculumModal={() => setCurriculumModalOpen(true)}
                     />
                 ) : (
                     <StudyScreen
@@ -332,6 +519,18 @@ export default function Home() {
                 onClose={handleCloseChat}
                 onSendMessage={handleSendMessage}
                 isLoading={isChatLoading}
+                prefillMessage={chatPrefill}
+            />
+
+            {/* Curriculum modal */}
+            <CurriculumModal
+                open={curriculumModalOpen}
+                onClose={() => setCurriculumModalOpen(false)}
+                activeCurriculum={activeCurriculum}
+                onCreateCurriculum={handleCreateCurriculum}
+                onStartStudy={handleStartCurriculumStudy}
+                onClearCurriculum={handleClearCurriculum}
+                isCreating={isCreatingCurriculum}
             />
         </div>
     )
