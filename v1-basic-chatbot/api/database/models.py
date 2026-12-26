@@ -258,3 +258,32 @@ class StudySession(Base):
 
     # Relationships
     curriculum = relationship("Curriculum", back_populates="sessions")
+
+
+# ============== v8: Evaluation Infrastructure Models ==============
+
+
+class EvaluationRun(Base):
+    """Track evaluation runs for historical analysis.
+
+    Stores results from running evaluation suites against the system,
+    enabling tracking of quality metrics over time.
+    """
+
+    __tablename__ = "evaluation_runs"
+
+    id = Column(String(36), primary_key=True)  # UUID
+    experiment_name = Column(String(200), nullable=False, index=True)
+    # tutoring, flashcard, retrieval
+    dataset_type = Column(String(50), nullable=False)
+
+    # Metrics (stored as JSON for flexibility)
+    metrics = Column(JSON, nullable=False)
+
+    # Configuration used for this run
+    config = Column(JSON, default=dict)
+
+    # Metadata
+    sample_size = Column(Integer, default=0)
+    created_at = Column(DateTime, default=datetime.now(timezone.utc))
+    notes = Column(Text, nullable=True)

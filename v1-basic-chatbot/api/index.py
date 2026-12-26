@@ -109,6 +109,12 @@ from .services.curriculum_service import (
     end_study_session,
 )
 
+from .evaluation.run_baseline import (
+    run_tutoring_evaluation,
+    run_flashcard_evaluation,
+    run_retrieval_evaluation
+)
+
 import os
 POSTGRES_URL = os.getenv("POSTGRES_URL")
 print(f"POSTGRES_URL: {POSTGRES_URL}")
@@ -1525,6 +1531,202 @@ def get_curriculum_flashcard(
         source="curriculum-generated",
         flashcard_id=flashcard_id,
     )
+
+# ============== v8 Evaluation Endpoints ==============
+
+
+class GenerateTestsetRequest(BaseModel):
+    docs_path: str = "documents"
+    test_size: int = 100
+    dataset_name: Optional[str] = None
+
+
+class GenerateTestsetResponse(BaseModel):
+    status: str
+    test_cases_generated: int
+    dataset_id: str
+    dataset_name: str
+
+
+class EvaluationRequest(BaseModel):
+    dataset_type: str  # "tutoring", "flashcard", "retrieval", "all"
+    # Name of LangSmith dataset to evaluate against
+    dataset_name: Optional[str] = None
+    experiment_name: Optional[str] = None
+
+
+class EvaluationResult(BaseModel):
+    dataset_type: str
+    experiment_name: str
+    metrics: dict
+    sample_size: int
+    timestamp: str
+
+
+@app.post("/api/evaluation/run", response_model=EvaluationResult)
+def run_evaluation(request: EvaluationRequest):
+    """Run evaluation on specified dataset.
+
+    Supports tutoring, flashcard, retrieval, or all evaluations.
+    """
+
+    if IS_VERCEL:
+        raise HTTPException(
+            status_code=503,
+            detail="Full evaluation not supported on Vercel. Use local development"
+        )
+
+    from datetime import datetime, timezone
+    from .evaluation.run_baseline import (
+        run_tutoring_evaluation,
+        run_flashcard_evaluation,
+        run_retrieval_evaluation
+    )
+
+    experiment_name = request.experiment_name or f"eval={datetime.now(timezone.utc).strftime('%Y%m%d-%H%M')}"
+
+    # Define wrapper functions that connect our system
+    def tutor_system(inputs: dict) -> dict:
+        context = search_materials(inputs.get("question", ""), k=4)
+        response = tutor_explain(
+            tutor_llm,
+            inputs.get("question", ""),
+            context,
+            None,  # Card context
+            "",  # memory context
+        )
+        return {"response": response}
+
+    def flashcard_system(inputs: dict) -> dict:
+        context = search_materials(inputs.get("topic", ""), k=4)
+        card = generate_single_card(
+            card_generator_llm,
+            inputs.get("topic", ""),
+            [],  # subtopics
+            context,
+        )
+        return {
+            "question": card.get("question", "") if card else "",
+            "answer": card.get("answer", "") if card else "",
+        }
+
+    def retrieval_system(inputs: dict) -> dict:
+        context = search_materials(inputs.get("query", ""), k=5)
+        # Split context into chunks
+        chunks = context.split("\n\n---\n\n") if context else []
+        return {"contexts": chunks}
+
+    metrics = {}
+    sample_size = 0
+
+    if request.dataset_type in ["tutoring", "all"]:
+        dataset = request.dataset_name or "tutoring-evaluation-v1"
+        result = run_tutoring_evaluation(
+            tutor_system,
+            dataset_name=dataset,
+            experiment_prefix=f"tutor-{experiment_name}",
+        )
+        metrics["tutoring_quality"] = result.get("tutoring_quality", 0)
+        sample_size += result.get("sample_size", 0)
+
+    if request.dataset_type in ["flashcard", "all"]:
+        dataset = request.dataset_name or "flashcard-quality-v1"
+        result = run_flashcard_evaluation(
+            flashcard_system,
+            dataset_name=dataset,
+            experiment_prefix=f"flashcard-{experiment_name}",
+        )
+        metrics["flashcard_quality"] = result.get("flashcard_quality", 0)
+        sample_size += result.get("sample_size", 0)
+
+    if request.dataset_type in ["retrieval", "all"]:
+        dataset = request.dataset_name or "retrieval-quality-v1"
+        result = run_retrieval_evaluation(
+            retrieval_system,
+            dataset_name=dataset,
+            experiment_prefix=f"retrieval-{experiment_name}",
+        )
+        metrics["retrieval_precision"] = result.get("retrieval_precision", 0)
+        sample_size += result.get("sample_size", 0)
+
+    return EvaluationResult(
+        dataset_type=request.dataset_type,
+        experiment_name=experiment_name,
+        metrics=metrics,
+        sample_size=sample_size,
+        timestamp=datetime.now(timezone.utc).isoformat(),
+    )
+
+
+@app.post("/api/evaluation/generate-testset", response_model=GenerateTestsetResponse)
+def generate_test_data(request: GenerateTestsetRequest):
+    """Generate synthetic test data from reference materials.
+
+    Uses RAGAS to generate diverse questions from the knowledge graph
+    extracted from documents.
+    """
+    if IS_VERCEL:
+        raise HTTPException(
+            status_code=503,
+            detail="Test generation not supported on Vercel. Use local development.",
+        )
+
+    from datetime import datetime, timezone
+    from .evaluation.testset_generator import (
+        load_reference_documents,
+        generate_tutoring_testset,
+        validate_testset,
+    )
+
+    from .evaluation.dataset_builder import create_tutoring_evaluation_dataset
+
+    # Load and chunk documents
+    documents = load_reference_documents(request.docs_path)
+    if not documents:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No documents found in {request.docs_path}",
+        )
+
+    # Generate test cases
+    testset = generate_tutoring_testset(documents, request.test_size)
+    if testset.empty:
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to generate test cases",
+        )
+
+    # Validate and filter
+    testset = validate_testset(testset)
+
+    # Create dataset name if not provided
+    dataset_name = request.dataset_name or f"tutoring-eval-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
+
+    # Create LangSmith dataset
+    result = create_tutoring_evaluation_dataset(testset, dataset_name)
+    if not result:
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to create LangSmith dataset. Check LANGSMITH_API_KEY.",
+        )
+
+    return GenerateTestsetResponse(
+        status="success",
+        test_cases_generated=len(testset),
+        dataset_id=str(result["id"]),
+        dataset_name=result["name"],
+    )
+
+
+@app.get("/api/evaluation/dashboard")
+def get_evaluation_dashboard():
+    """Get evaluation dashboard data.
+
+    Returns current scores, trends, weak areas, and recommendations.
+    """
+    from .evaluation.dashboard import get_dashboard_metrics
+
+    return get_dashboard_metrics()
 
 
 # Serve static files (local development only)

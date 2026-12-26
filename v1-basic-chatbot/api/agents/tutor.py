@@ -39,7 +39,8 @@ def create_tutor_agent(model_name: str = "qwen/qwen3.8-27b"):
 def tutor_explain(llm: ChatGroq,
                   query: str,
                   context: str = "",
-                  card_context: dict | None = None) -> str | None:
+                  card_context: dict | None = None,
+                  memory_context: str = "") -> str | None:
     """
     Have the Tutor explain a concept
 
@@ -54,6 +55,16 @@ def tutor_explain(llm: ChatGroq,
     """
     # Build the system message
     system_content = TUTOR_PROMPT
+
+    # Add memory context if present (struggles, preferences from past sessions)
+    if memory_context:
+        system_content += f"""
+
+        Student learning context:
+        {memory_context}
+
+        Use this context to personalize your explanation. If the student has struggled
+        with related concepts before, be extra clear on those points."""
 
     # Add card context if provided
     if card_context:

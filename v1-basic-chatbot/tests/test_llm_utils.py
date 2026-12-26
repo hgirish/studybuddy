@@ -1,6 +1,5 @@
+from api.llm_utils import parse_json_response, normalize_llm_content
 import pytest
-
-from api.llm_utils import normalize_llm_content, parse_json_response
 
 
 def test_parse_plain_json():
@@ -19,5 +18,5 @@ def test_parse_fenced_json(content):
 
 
 def test_normalize_structured_content():
-    content = [{"text": '{"cards": '}, {"text": "[]}" }]
+    content = [{"text": '{"cards": '}, {"text": "[]}"}]
     assert normalize_llm_content(content) == '{"cards": []}'
